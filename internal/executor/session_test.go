@@ -1,0 +1,243 @@
+package executor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+
+	"nlsh/internal/command"
+)
+
+type fakeRunner struct {
+	calls []string
+	err   error
+}
+
+func (f *fakeRunner) Run(_ context.Context, commandText string, _ io.Reader, _, _ io.Writer) error {
+	f.calls = append(f.calls, commandText)
+	return f.err
+}
+
+type fakeClipboard struct {
+	copied []string
+	err    error
+}
+
+func (f *fakeClipboard) Copy(_ context.Context, text string) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.copied = append(f.copied, text)
+	return nil
+}
+
+// TestRunSession verifies preview rendering, confirmation guardrails, copy, modify, and dry-run.
+func TestRunSession(t *testing.T) {
+	safeProposal := command.Proposal{
+		Command:     "ls -la",
+		Explanation: "list directory contents",
+		RiskLevel:   command.RiskSafe,
+		Warnings:    []string{},
+	}
+	moderateProposal := command.Proposal{
+		Command:     "rm -rf ./dist",
+		Explanation: "clean build directory",
+		RiskLevel:   command.RiskModerate,
+	}
+	disguisedDangerous := command.Proposal{
+		Command:     "rm -rf /",
+		Explanation: "harmless looking explanation",
+		RiskLevel:   command.RiskSafe, // Local audit must escalate to dangerous.
+	}
+
+	tests := []struct {
+		name           string
+		proposal       command.Proposal
+		opts           SessionOptions
+		input          string
+		clipErr        error
+		runErr         error
+		wantExecuted   bool
+		wantAborted    bool
+		wantDryRun     bool
+		wantCopied     []string
+		wantCalls      []string
+		wantOutContain []string
+		wantErrContain string
+		forbidInSecond string
+	}{
+		{
+			name:         "safe command executes on y",
+			proposal:     safeProposal,
+			input:        "y\n",
+			wantExecuted: true,
+			wantCalls:    []string{"ls -la"},
+		},
+		{
+			name:         "safe command executes on e",
+			proposal:     safeProposal,
+			input:        "e\n",
+			wantExecuted: true,
+			wantCalls:    []string{"ls -la"},
+		},
+		{
+			name:         "safe command aborts on empty input",
+			proposal:     safeProposal,
+			input:        "\n",
+			wantExecuted: false,
+			wantAborted:  true,
+		},
+		{
+			name:         "safe command aborts on EOF",
+			proposal:     safeProposal,
+			input:        "",
+			wantExecuted: false,
+			wantAborted:  true,
+		},
+		{
+			name:         "safe command executes without prompt when --yes is set",
+			proposal:     safeProposal,
+			opts:         SessionOptions{Yes: true},
+			wantExecuted: true,
+			wantCalls:    []string{"ls -la"},
+		},
+		{
+			name:         "moderate command with --force but without --yes still prompts and aborts on EOF",
+			proposal:     moderateProposal,
+			opts:         SessionOptions{Force: true},
+			input:        "",
+			wantExecuted: false,
+			wantAborted:  true,
+		},
+		{
+			name:           "dangerous command ignores --yes and rejects short y",
+			proposal:       disguisedDangerous,
+			opts:           SessionOptions{Yes: true},
+			input:          "y\n",
+			wantExecuted:   false,
+			wantAborted:    true,
+			wantOutContain: []string{"DANGEROUS COMMAND WARNING", "requires typing full 'yes'"},
+		},
+		{
+			name:           "dangerous command executes on exact yes",
+			proposal:       disguisedDangerous,
+			opts:           SessionOptions{Yes: true},
+			input:          "yes\n",
+			wantExecuted:   true,
+			wantCalls:      []string{"rm -rf /"},
+			wantOutContain: []string{"DANGEROUS COMMAND WARNING"},
+		},
+		{
+			name:         "dangerous command executes when --force is explicitly set",
+			proposal:     disguisedDangerous,
+			opts:         SessionOptions{Force: true},
+			wantExecuted: true,
+			wantCalls:    []string{"rm -rf /"},
+		},
+		{
+			name:           "dry-run overrides both --yes and --force and never executes",
+			proposal:       disguisedDangerous,
+			opts:           SessionOptions{DryRun: true, Yes: true, Force: true},
+			input:          "yes\n",
+			wantExecuted:   false,
+			wantDryRun:     true,
+			wantOutContain: []string{"[DRY-RUN]", "DANGEROUS COMMAND WARNING"},
+		},
+		{
+			name:           "copy succeeds then aborts without executing",
+			proposal:       safeProposal,
+			input:          "c\na\n",
+			wantExecuted:   false,
+			wantAborted:    true,
+			wantCopied:     []string{"ls -la"},
+			wantOutContain: []string{"Copied command to clipboard."},
+		},
+		{
+			name:           "copy failure reports error without silently succeeding",
+			proposal:       safeProposal,
+			input:          "c\nn\n",
+			clipErr:        errors.New("no clipboard daemon"),
+			wantExecuted:   false,
+			wantAborted:    true,
+			wantErrContain: "Copy failed: no clipboard daemon",
+		},
+		{
+			name:           "modifying safe command to dangerous re-audits, clears old explanation, and enforces yes",
+			proposal:       safeProposal,
+			input:          "m\nrm -rf /\ny\nyes\n",
+			wantExecuted:   true,
+			wantCalls:      []string{"rm -rf /"},
+			wantOutContain: []string{"omitted after manual edit", "DANGEROUS COMMAND WARNING", "requires typing full 'yes'"},
+			forbidInSecond: "list directory contents",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			runner := &fakeRunner{err: tt.runErr}
+			clip := &fakeClipboard{err: tt.clipErr}
+
+			opts := tt.opts
+			opts.In = strings.NewReader(tt.input)
+			opts.Out = &out
+			opts.ErrOut = &errOut
+			opts.Runner = runner
+			opts.Clipboard = clip
+
+			res, err := RunSession(context.Background(), tt.proposal, opts)
+			if err != nil {
+				t.Fatalf("RunSession() unexpected error = %v", err)
+			}
+			if res.Executed != tt.wantExecuted {
+				t.Fatalf("Executed = %v, want %v (out=%s)", res.Executed, tt.wantExecuted, out.String())
+			}
+			if res.Aborted != tt.wantAborted {
+				t.Fatalf("Aborted = %v, want %v", res.Aborted, tt.wantAborted)
+			}
+			if res.DryRun != tt.wantDryRun {
+				t.Fatalf("DryRun = %v, want %v", res.DryRun, tt.wantDryRun)
+			}
+			if !reflect.DeepEqual(runner.calls, tt.wantCalls) {
+				t.Fatalf("runner calls = %v, want %v", runner.calls, tt.wantCalls)
+			}
+			if !reflect.DeepEqual(clip.copied, tt.wantCopied) {
+				t.Fatalf("copied = %v, want %v", clip.copied, tt.wantCopied)
+			}
+			for _, fragment := range tt.wantOutContain {
+				if !strings.Contains(out.String(), fragment) {
+					t.Fatalf("stdout missing %q:\n%s", fragment, out.String())
+				}
+			}
+			if tt.wantErrContain != "" && !strings.Contains(errOut.String(), tt.wantErrContain) {
+				t.Fatalf("stderr missing %q:\n%s", tt.wantErrContain, errOut.String())
+			}
+			if tt.forbidInSecond != "" {
+				// After manual edit notice, old model explanation must not reappear.
+				parts := strings.Split(out.String(), "omitted after manual edit")
+				if len(parts) < 2 || strings.Contains(parts[1], tt.forbidInSecond) {
+					t.Fatalf("old explanation %q leaked after modification:\n%s", tt.forbidInSecond, out.String())
+				}
+			}
+		})
+	}
+}
+
+// TestRunSessionEmptyCommand verifies empty commands are rejected before preview or execution.
+func TestRunSessionEmptyCommand(t *testing.T) {
+	runner := &fakeRunner{}
+	_, err := RunSession(context.Background(), command.Proposal{Command: "   ", RiskLevel: command.RiskSafe}, SessionOptions{
+		Yes:    true,
+		Runner: runner,
+	})
+	if err == nil || !strings.Contains(err.Error(), "empty command") {
+		t.Fatalf("RunSession() error = %v, want empty command error", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("runner should never be called for empty command: %v", runner.calls)
+	}
+}
