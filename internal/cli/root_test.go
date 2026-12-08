@@ -199,6 +199,30 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
+			name:  "conditional dangerous command ignores --yes end-to-end",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"--yes", "conditional shutdown"},
+			input: "y\n",
+			proposal: command.Proposal{
+				Command:     "if true; then shutdown now; fi",
+				Explanation: "claimed safe by model",
+				RiskLevel:   command.RiskSafe,
+			},
+			wantOut: "DANGEROUS COMMAND WARNING",
+		},
+		{
+			name:  "loop dangerous command ignores --yes end-to-end",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"--yes", "loop delete"},
+			input: "y\n",
+			proposal: command.Proposal{
+				Command:     "for x in a; do rm -rf /; done",
+				Explanation: "claimed safe by model",
+				RiskLevel:   command.RiskSafe,
+			},
+			wantOut: "DANGEROUS COMMAND WARNING",
+		},
+		{
 			name: "dangerous command executes with --force",
 			env:  map[string]string{"NLSH_API_KEY": secretKey},
 			args: []string{"--force", "delete root"},

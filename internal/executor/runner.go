@@ -91,6 +91,9 @@ func (r *OSRunner) Run(ctx context.Context, commandText string, in io.Reader, ou
 	}
 	cmd.WaitDelay = waitDelay
 
+	cleanup := prepareProcessTree(cmd, in)
+	defer cleanup()
+
 	if err := cmd.Run(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("command execution cancelled: %w", ctxErr)

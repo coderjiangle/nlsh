@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -184,7 +185,8 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 
 		if audited.RiskLevel == command.RiskDangerous {
 			if choice == "yes" {
-				if err := runApprovedCommand(ctx, opts.Runner, audited.Command, in, out, errOut); err != nil {
+				cmdIn := remainingInput(in, reader)
+				if err := runApprovedCommand(ctx, opts.Runner, audited.Command, cmdIn, out, errOut); err != nil {
 					return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, err
 				}
 				return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, nil
@@ -196,7 +198,8 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 		}
 
 		if lower == "y" || lower == "yes" || lower == "e" || lower == "exec" || lower == "execute" {
-			if err := runApprovedCommand(ctx, opts.Runner, audited.Command, in, out, errOut); err != nil {
+			cmdIn := remainingInput(in, reader)
+			if err := runApprovedCommand(ctx, opts.Runner, audited.Command, cmdIn, out, errOut); err != nil {
 				return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, err
 			}
 			return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, nil
@@ -255,20 +258,53 @@ func writeLine(out io.Writer, msg string) error {
 	return nil
 }
 
+type readLineResult struct {
+	line string
+	eof  bool
+	err  error
+}
+
+// remainingInput preserves any bytes buffered by bufio.Reader ahead of rawIn for child stdin.
+func remainingInput(rawIn io.Reader, br *bufio.Reader) io.Reader {
+	if br == nil || br.Buffered() == 0 {
+		return rawIn
+	}
+	buffered, err := br.Peek(br.Buffered())
+	if err != nil || len(buffered) == 0 {
+		return rawIn
+	}
+	copied := make([]byte, len(buffered))
+	copy(copied, buffered)
+	return io.MultiReader(bytes.NewReader(copied), rawIn)
+}
+
 func readLine(ctx context.Context, reader *bufio.Reader) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return "", false, fmt.Errorf("read input aborted: %w", err)
 	}
 
-	line, err := reader.ReadString('\n')
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			if strings.TrimSpace(line) == "" {
-				return "", true, nil
+	ch := make(chan readLineResult, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if strings.TrimSpace(line) == "" {
+					ch <- readLineResult{eof: true}
+					return
+				}
+				ch <- readLineResult{line: strings.TrimRight(line, "\r\n")}
+				return
 			}
-			return strings.TrimRight(line, "\r\n"), false, nil
+			ch <- readLineResult{err: fmt.Errorf("read confirmation input: %w", err)}
+			return
 		}
-		return "", false, fmt.Errorf("read confirmation input: %w", err)
+		ch <- readLineResult{line: strings.TrimRight(line, "\r\n")}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", false, fmt.Errorf("read input aborted: %w", ctx.Err())
+	case res := <-ch:
+		return res.line, res.eof, res.err
 	}
-	return strings.TrimRight(line, "\r\n"), false, nil
 }

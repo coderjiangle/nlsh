@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -50,16 +52,19 @@ func RenderPreview(out io.Writer, data PreviewData) error {
 		b.WriteByte('\n')
 	}
 
+	safeCommand := sanitizeTerminalText(data.Proposal.Command, true)
+	safeExplanation := sanitizeTerminalText(data.Proposal.Explanation, false)
+
 	b.WriteString(titleStyle.Render("Command:"))
 	b.WriteByte('\n')
-	b.WriteString(cmdBoxStyle.Render(data.Proposal.Command))
+	b.WriteString(cmdBoxStyle.Render(safeCommand))
 	b.WriteByte('\n')
 
 	b.WriteString(titleStyle.Render("Explanation: "))
-	if data.Modified || strings.TrimSpace(data.Proposal.Explanation) == "" {
+	if data.Modified || strings.TrimSpace(safeExplanation) == "" {
 		b.WriteString(mutedStyle.Render("(omitted after manual edit; original model explanation discarded)"))
 	} else {
-		b.WriteString(data.Proposal.Explanation)
+		b.WriteString(safeExplanation)
 	}
 	b.WriteByte('\n')
 
@@ -71,7 +76,11 @@ func RenderPreview(out io.Writer, data PreviewData) error {
 		b.WriteString(titleStyle.Render("Warnings:"))
 		b.WriteByte('\n')
 		for _, w := range data.Proposal.Warnings {
-			line := fmt.Sprintf("  - %s", w)
+			safeWarning := sanitizeTerminalText(w, false)
+			if safeWarning == "" {
+				continue
+			}
+			line := fmt.Sprintf("  - %s", safeWarning)
 			if data.Proposal.RiskLevel == command.RiskDangerous {
 				b.WriteString(warnStyle.Render(line))
 			} else {
@@ -137,4 +146,113 @@ func RenderOutputFooter(out io.Writer, runErr error) error {
 		return fmt.Errorf("write output footer: %w", err)
 	}
 	return nil
+}
+
+// sanitizeTerminalText strips ANSI/C1 escape sequences, control characters, and bidi overrides.
+func sanitizeTerminalText(s string, allowNewline bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+
+	i := 0
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+
+		// Strip 7-bit ESC sequences (CSI, OSC, DCS, SOS, PM, APC, and 2-byte ESC codes).
+		if r == 0x1b {
+			i = skipEscSequence(s, i+1)
+			continue
+		}
+		// Strip 8-bit C1 CSI sequence (U+009B).
+		if r == 0x009b {
+			i = skipCSIBody(s, i+size)
+			continue
+		}
+		// Strip 8-bit C1 string sequences (DCS, SOS, OSC, PM, APC).
+		if r == 0x0090 || r == 0x0098 || r == 0x009d || r == 0x009e || r == 0x009f {
+			i = skipStringSequence(s, i+size)
+			continue
+		}
+
+		if r == '\n' {
+			if allowNewline {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+			i += size
+			continue
+		}
+		if r == '\t' {
+			b.WriteByte(' ')
+			i += size
+			continue
+		}
+		if unicode.IsControl(r) || isBidiControl(r) {
+			i += size
+			continue
+		}
+
+		b.WriteRune(r)
+		i += size
+	}
+	return b.String()
+}
+
+func skipEscSequence(s string, i int) int {
+	if i >= len(s) {
+		return i
+	}
+	switch s[i] {
+	case '[':
+		return skipCSIBody(s, i+1)
+	case ']', 'P', 'X', '^', '_':
+		return skipStringSequence(s, i+1)
+	default:
+		// Skip optional intermediate bytes (0x20-0x2F) and final byte (0x30-0x7E).
+		for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2F {
+			i++
+		}
+		if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7E {
+			i++
+		}
+		return i
+	}
+}
+
+func skipCSIBody(s string, i int) int {
+	for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3F {
+		i++
+	}
+	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2F {
+		i++
+	}
+	if i < len(s) && s[i] >= 0x40 && s[i] <= 0x7E {
+		i++
+	}
+	return i
+}
+
+func skipStringSequence(s string, i int) int {
+	for i < len(s) {
+		if s[i] == 0x07 {
+			return i + 1
+		}
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+			return i + 2
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x009c {
+			return i + size
+		}
+		i += size
+	}
+	return i
+}
+
+func isBidiControl(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }

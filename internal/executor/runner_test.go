@@ -1,11 +1,13 @@
 package executor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -31,6 +33,36 @@ func TestHelperProcess(t *testing.T) {
 	case "sleep":
 		time.Sleep(10 * time.Second)
 		os.Exit(0)
+	case "spawn_tree":
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
+		child.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "NLSH_TEST_MODE=grandchild_sleep")
+		childOut, err := child.StdoutPipe()
+		if err != nil {
+			os.Exit(2)
+		}
+		if err := child.Start(); err != nil {
+			os.Exit(3)
+		}
+		addrLine, err := bufio.NewReader(childOut).ReadString('\n')
+		if err != nil {
+			os.Exit(4)
+		}
+		fmt.Print(addrLine)
+		_ = child.Wait()
+		os.Exit(0)
+	case "grandchild_sleep":
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			os.Exit(5)
+		}
+		fmt.Println(ln.Addr().String())
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
 	default:
 		os.Exit(1)
 	}
@@ -94,4 +126,62 @@ func TestOSRunner(t *testing.T) {
 			t.Fatalf("cancellation took too long: %v", elapsed)
 		}
 	})
+}
+
+// TestOSRunnerKillsProcessTree verifies cancelling a command kills spawned grandchild processes too.
+func TestOSRunnerKillsProcessTree(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	defer func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	}()
+
+	runner := NewOSRunner(strings.NewReader(""), pw, io.Discard)
+	runner.makeCmd = helperCmdFactory("spawn_tree")
+
+	runDone := make(chan error, 1)
+	go func() {
+		err := runner.Execute(ctx, "simulated")
+		_ = pw.Close()
+		runDone <- err
+	}()
+
+	addrLine, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed reading grandchild address: %v", err)
+	}
+	addr := strings.TrimSpace(addrLine)
+
+	// Confirm grandchild is actively listening before cancellation.
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("grandchild listener %s not reachable before cancel: %v", addr, err)
+	}
+	_ = conn.Close()
+
+	cancel()
+
+	select {
+	case runErr := <-runDone:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("Execute() error = %v, want context.Canceled", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Execute() did not return promptly after cancellation")
+	}
+
+	// Verify the grandchild listener closed (meaning the grandchild process itself was terminated).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c, dialErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if dialErr != nil {
+			return
+		}
+		_ = c.Close()
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("grandchild process remained alive at %s after parent cancellation", addr)
 }

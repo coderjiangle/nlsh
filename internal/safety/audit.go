@@ -3,6 +3,7 @@ package safety
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"nlsh/internal/command"
 )
@@ -78,6 +79,10 @@ func Audit(cmdText string, modelRisk command.RiskLevel) Result {
 	}
 
 	auditRecursive(cmdText, 0, addFinding)
+
+	if hasTerminalControlChars(cmdText) {
+		addFinding("control-char-in-command", command.RiskDangerous, "command contains raw terminal control characters")
+	}
 
 	if strings.TrimSpace(cmdText) == "" {
 		addFinding("empty-command", command.RiskDangerous, "command is empty")
@@ -242,6 +247,13 @@ func unwrapCommandWords(words []token) []token {
 
 		name := normalizeCmdName(cur[0].value)
 		switch name {
+		case "if", "elif", "then", "else", "while", "until", "do", "!", "coproc":
+			// Strip compound shell keywords and pipeline negation to inspect the underlying command.
+			cur = cur[1:]
+		case "for", "select", "case":
+			// Loop/case headers hold iteration or match items rather than an executable command;
+			// any nested substitutions inside them were already audited above.
+			return nil
 		case "sudo", "doas":
 			cur = skipPrefixOptions(cur[1:], map[string]bool{
 				"-u": true, "-g": true, "-C": true, "-D": true, "-h": true,
@@ -660,4 +672,17 @@ func joinTokenValues(tokens []token) string {
 		parts = append(parts, t.value)
 	}
 	return strings.Join(parts, " ")
+}
+
+// hasTerminalControlChars detects raw control runes (excluding \n and \t) that can spoof previews.
+func hasTerminalControlChars(s string) bool {
+	for _, r := range s {
+		if r == '\n' || r == '\t' {
+			continue
+		}
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }

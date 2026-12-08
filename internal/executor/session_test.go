@@ -7,19 +7,30 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"nlsh/internal/command"
 )
 
 type fakeRunner struct {
 	calls  []string
+	inputs []string
+	readIn bool
 	output string
 	err    error
 }
 
-func (f *fakeRunner) Run(_ context.Context, commandText string, _ io.Reader, out, _ io.Writer) error {
+func (f *fakeRunner) Run(_ context.Context, commandText string, in io.Reader, out, _ io.Writer) error {
 	f.calls = append(f.calls, commandText)
+	if f.readIn && in != nil {
+		data, err := io.ReadAll(in)
+		if err != nil {
+			return err
+		}
+		f.inputs = append(f.inputs, string(data))
+	}
 	if f.output != "" && out != nil {
 		_, _ = io.WriteString(out, f.output)
 	}
@@ -297,6 +308,129 @@ func TestRunSessionOutputBoundaries(t *testing.T) {
 			}
 			if headerIdx >= cmdOutIdx || cmdOutIdx >= footerIdx {
 				t.Fatalf("unexpected ordering (header=%d, cmdOut=%d, footer=%d):\n%s", headerIdx, cmdOutIdx, footerIdx, text)
+			}
+		})
+	}
+}
+
+type syncOutBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncOutBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncOutBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRunSessionCancelWhileWaitingInput verifies context cancellation unblocks confirmation input immediately.
+func TestRunSessionCancelWhileWaitingInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	}()
+
+	out := &syncOutBuffer{}
+	runner := &fakeRunner{}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunSession(ctx, command.Proposal{
+			Command:     "ls -la",
+			Explanation: "list files",
+			RiskLevel:   command.RiskSafe,
+		}, SessionOptions{
+			In:     pr,
+			Out:    out,
+			ErrOut: io.Discard,
+			Runner: runner,
+		})
+		done <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for !strings.Contains(out.String(), "Action [") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(out.String(), "Action [") {
+		t.Fatalf("expected confirmation prompt before cancel, got:\n%s", out.String())
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSession() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RunSession() remained blocked on stdin after context cancellation")
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("runner must not execute when cancelled: %v", runner.calls)
+	}
+}
+
+// TestRunSessionForwardsBufferedStdin ensures bytes read ahead by bufio.Reader reach the child command.
+func TestRunSessionForwardsBufferedStdin(t *testing.T) {
+	tests := []struct {
+		name     string
+		proposal command.Proposal
+		input    string
+		wantIn   string
+	}{
+		{
+			name: "dangerous yes confirmation preserves remaining piped stdin",
+			proposal: command.Proposal{
+				Command:     "rm -rf /",
+				Explanation: "dangerous",
+				RiskLevel:   command.RiskDangerous,
+			},
+			input:  "yes\npayload\nsecond\n",
+			wantIn: "payload\nsecond\n",
+		},
+		{
+			name: "safe y confirmation preserves remaining piped stdin",
+			proposal: command.Proposal{
+				Command:     "cat",
+				Explanation: "read stdin",
+				RiskLevel:   command.RiskSafe,
+			},
+			input:  "y\npayload\n",
+			wantIn: "payload\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			runner := &fakeRunner{readIn: true}
+
+			res, err := RunSession(context.Background(), tt.proposal, SessionOptions{
+				In:     strings.NewReader(tt.input),
+				Out:    &out,
+				ErrOut: io.Discard,
+				Runner: runner,
+			})
+			if err != nil {
+				t.Fatalf("RunSession() error = %v", err)
+			}
+			if !res.Executed {
+				t.Fatal("expected Executed=true")
+			}
+			if !reflect.DeepEqual(runner.inputs, []string{tt.wantIn}) {
+				t.Fatalf("runner stdin = %q, want %q", runner.inputs, []string{tt.wantIn})
 			}
 		})
 	}
