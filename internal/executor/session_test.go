@@ -13,12 +13,16 @@ import (
 )
 
 type fakeRunner struct {
-	calls []string
-	err   error
+	calls  []string
+	output string
+	err    error
 }
 
-func (f *fakeRunner) Run(_ context.Context, commandText string, _ io.Reader, _, _ io.Writer) error {
+func (f *fakeRunner) Run(_ context.Context, commandText string, _ io.Reader, out, _ io.Writer) error {
 	f.calls = append(f.calls, commandText)
+	if f.output != "" && out != nil {
+		_, _ = io.WriteString(out, f.output)
+	}
 	return f.err
 }
 
@@ -239,5 +243,61 @@ func TestRunSessionEmptyCommand(t *testing.T) {
 	}
 	if len(runner.calls) != 0 {
 		t.Fatalf("runner should never be called for empty command: %v", runner.calls)
+	}
+}
+
+// TestRunSessionOutputBoundaries verifies executed command output is visually framed from CLI text.
+func TestRunSessionOutputBoundaries(t *testing.T) {
+	tests := []struct {
+		name       string
+		runErr     error
+		wantFooter string
+	}{
+		{
+			name:       "zero exit frames output with exit 0",
+			wantFooter: "End Output (exit 0)",
+		},
+		{
+			name:       "ExitError frames output with numeric exit code",
+			runErr:     &ExitError{Code: 42, Err: errors.New("exit status 42")},
+			wantFooter: "End Output (exit 42)",
+		},
+		{
+			name:       "generic failure frames output as failed",
+			runErr:     errors.New("exec failed"),
+			wantFooter: "End Output (failed)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			runner := &fakeRunner{output: "ACTUAL_CMD_STDOUT\n", err: tt.runErr}
+
+			_, err := RunSession(context.Background(), command.Proposal{
+				Command:     "echo hello-from-command",
+				Explanation: "print greeting",
+				RiskLevel:   command.RiskSafe,
+			}, SessionOptions{
+				Yes:    true,
+				Out:    &out,
+				ErrOut: &errOut,
+				Runner: runner,
+			})
+			if !errors.Is(err, tt.runErr) {
+				t.Fatalf("RunSession() error = %v, want %v", err, tt.runErr)
+			}
+
+			text := out.String()
+			headerIdx := strings.Index(text, "Command Output")
+			cmdOutIdx := strings.Index(text, "ACTUAL_CMD_STDOUT")
+			footerIdx := strings.Index(text, tt.wantFooter)
+			if headerIdx < 0 || cmdOutIdx < 0 || footerIdx < 0 {
+				t.Fatalf("missing expected output framing in:\n%s", text)
+			}
+			if headerIdx >= cmdOutIdx || cmdOutIdx >= footerIdx {
+				t.Fatalf("unexpected ordering (header=%d, cmdOut=%d, footer=%d):\n%s", headerIdx, cmdOutIdx, footerIdx, text)
+			}
+		})
 	}
 }

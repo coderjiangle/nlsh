@@ -2,6 +2,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -98,4 +99,42 @@ func renderRiskBadge(level command.RiskLevel, safeStyle, moderateStyle, dangerou
 	default:
 		return dangerousStyle.Render(strings.ToUpper(string(level)))
 	}
+}
+
+// RenderOutputHeader writes a styled divider before streaming executed command output.
+func RenderOutputHeader(out io.Writer) error {
+	renderer := lipgloss.NewRenderer(out)
+	headerStyle := renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
+	line := "\n" + headerStyle.Render("── Command Output ────────────────────────────────") + "\n"
+	if _, err := io.WriteString(out, line); err != nil {
+		return fmt.Errorf("write output header: %w", err)
+	}
+	return nil
+}
+
+// RenderOutputFooter writes a styled closing divider showing the command completion status.
+func RenderOutputFooter(out io.Writer, runErr error) error {
+	renderer := lipgloss.NewRenderer(out)
+	okStyle := renderer.NewStyle().Foreground(lipgloss.Color("2"))
+	errStyle := renderer.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))
+
+	var label string
+	var styled string
+	if runErr == nil {
+		label = "── End Output (exit 0) ───────────────────────────"
+		styled = okStyle.Render(label)
+	} else {
+		var exitErr *ExitError
+		if errors.As(runErr, &exitErr) {
+			label = fmt.Sprintf("── End Output (exit %d) ──────────────────────────", exitErr.Code)
+		} else {
+			label = "── End Output (failed) ───────────────────────────"
+		}
+		styled = errStyle.Render(label)
+	}
+
+	if _, err := io.WriteString(out, "\n"+styled+"\n"); err != nil {
+		return fmt.Errorf("write output footer: %w", err)
+	}
+	return nil
 }

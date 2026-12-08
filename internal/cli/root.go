@@ -145,13 +145,12 @@ func runPipeline(
 		return err
 	}
 
-	// Emit only a simple progress status during streaming; never render unparsed JSON as a preview.
+	// Show a spinner while waiting for the first token, then update its label once streaming starts.
+	spin := newSpinner(errOut)
 	var progressOnce sync.Once
 	progressFn := func(_ string) {
 		progressOnce.Do(func() {
-			if errOut != nil {
-				_, _ = io.WriteString(errOut, "Generating command...\n") // Progress notice failure is non-fatal.
-			}
+			spin.SetLabel("Generating command...")
 		})
 	}
 
@@ -169,10 +168,12 @@ func runPipeline(
 	}
 
 	provider := newProvider(cfg, progressFn)
+	spin.Start("Thinking...")
 	proposal, err := provider.Generate(ctx, command.Request{
 		Prompt: prompt,
 		System: snapshot,
 	})
+	spin.Stop()
 	if err != nil {
 		return err
 	}

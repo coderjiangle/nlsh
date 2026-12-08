@@ -225,7 +225,14 @@ func runApprovedCommand(ctx context.Context, runner ShellRunner, commandText str
 	if runner == nil {
 		return errors.New("shell runner is not configured")
 	}
-	return runner.Run(ctx, commandText, in, out, errOut)
+	if err := RenderOutputHeader(out); err != nil {
+		return err
+	}
+	runErr := runner.Run(ctx, commandText, in, out, errOut)
+	if footerErr := RenderOutputFooter(out, runErr); footerErr != nil && runErr == nil {
+		return footerErr
+	}
+	return runErr
 }
 
 func writeActionPrompt(out io.Writer, risk command.RiskLevel) error {
