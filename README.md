@@ -1,5 +1,7 @@
 # nlsh — Natural Language Shell
 
+中文 | [English](README.en.md)
+
 `nlsh` 是一个单二进制 Go CLI 工具，通过兼容 OpenAI 协议的 LLM API 将自然语言转换为 Linux Shell 命令，并在本地静态审计、预览确认后执行。
 
 - **零信任执行**：默认展示命令、解释与风险级别，确认后执行；`dangerous` 命令忽略 `--yes`，需输入完整 `yes` 或 `--force`。
@@ -84,3 +86,7 @@ nlsh --yes "删除临时根目录"
 make check
 # 等效：gofmt -s -w . / go build / go test -race -v ./... / go vet ./... / golangci-lint run ./...
 ```
+
+## 开源协议
+
+[MIT License](LICENSE)
