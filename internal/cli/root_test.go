@@ -223,6 +223,30 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
+			name:  "sudo --user root shutdown now ignores --yes end-to-end",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"--yes", "wrapped shutdown"},
+			input: "y\n",
+			proposal: command.Proposal{
+				Command:     "sudo --user root shutdown now",
+				Explanation: "claimed safe by model",
+				RiskLevel:   command.RiskSafe,
+			},
+			wantOut: "DANGEROUS COMMAND WARNING",
+		},
+		{
+			name:  "env --chdir and env -S dangerous commands ignore --yes end-to-end",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"--yes", "env wrapped shutdown"},
+			input: "y\n",
+			proposal: command.Proposal{
+				Command:     "env --chdir /tmp true && env -S 'shutdown now'",
+				Explanation: "claimed safe by model",
+				RiskLevel:   command.RiskSafe,
+			},
+			wantOut: "DANGEROUS COMMAND WARNING",
+		},
+		{
 			name: "dangerous command executes with --force",
 			env:  map[string]string{"NLSH_API_KEY": secretKey},
 			args: []string{"--force", "delete root"},

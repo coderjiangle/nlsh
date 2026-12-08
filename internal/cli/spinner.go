@@ -33,6 +33,7 @@ func newSpinner(out io.Writer) *spinner {
 	return newSpinnerWithTTY(out, isTerminalWriter(out), defaultSpinnerInterval)
 }
 
+// newSpinnerWithTTY constructs a spinner with explicit TTY mode and frame interval (used in tests).
 func newSpinnerWithTTY(out io.Writer, tty bool, interval time.Duration) *spinner {
 	if interval <= 0 {
 		interval = defaultSpinnerInterval
@@ -109,6 +110,7 @@ func (s *spinner) Stop() {
 	}
 }
 
+// loop advances spinner frames on a ticker until Stop closes stopCh, then clears the line.
 func (s *spinner) loop() {
 	defer close(s.doneCh)
 
@@ -130,6 +132,7 @@ func (s *spinner) loop() {
 	}
 }
 
+// renderFrame redraws the current spinner frame and status label in place on the terminal.
 func (s *spinner) renderFrame(frame string) {
 	s.mu.Lock()
 	label := s.label
@@ -138,6 +141,7 @@ func (s *spinner) renderFrame(frame string) {
 	_, _ = fmt.Fprintf(s.out, "\r\033[K%s %s", frame, label) // Progress rendering failure is non-fatal.
 }
 
+// isTerminalWriter reports whether w is an interactive character-device terminal supporting ANSI escapes.
 func isTerminalWriter(w io.Writer) bool {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
 		return false

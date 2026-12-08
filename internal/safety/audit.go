@@ -2,6 +2,7 @@ package safety
 
 import (
 	"fmt"
+	"path"
 	"strings"
 	"unicode"
 
@@ -47,6 +48,7 @@ func MaxRisk(a, b command.RiskLevel) command.RiskLevel {
 	return normalizeRisk(b)
 }
 
+// normalizeRisk coerces unknown RiskLevel values to RiskDangerous as a fail-safe default.
 func normalizeRisk(level command.RiskLevel) command.RiskLevel {
 	switch level {
 	case command.RiskSafe, command.RiskModerate, command.RiskDangerous:
@@ -123,6 +125,7 @@ func AuditProposal(proposal command.Proposal) (command.Proposal, Result) {
 	return updated, result
 }
 
+// findingSink records a deduplicated rule match during recursive command inspection.
 type findingSink func(rule string, level command.RiskLevel, reason string)
 
 // auditRecursive lexes and inspects commands and nested substitutions up to maxAuditDepth.
@@ -163,7 +166,7 @@ func auditPipeline(pipe pipeline, depth int, add findingSink) {
 			}
 		}
 
-		words := unwrapCommandWords(cmd.words)
+		words := unwrapCommandWords(cmd.words, add)
 		if len(words) == 0 {
 			continue
 		}
@@ -180,6 +183,13 @@ func auditPipeline(pipe pipeline, depth int, add findingSink) {
 		}
 		if sawRemoteFetch && isShellOrInterpreter(cmdName) {
 			add("remote-script-pipe", command.RiskDangerous, fmt.Sprintf("pipes remote content directly into %s", cmdName))
+		}
+		if sawRemoteFetch {
+			for _, sub := range cmd.outProcSubs {
+				if containsShellOrInterpreter(sub) {
+					add("remote-script-pipe", command.RiskDangerous, "pipes remote content into a shell via output process substitution")
+				}
+			}
 		}
 
 		if isShellOrInterpreter(cmdName) {
@@ -237,7 +247,7 @@ func auditSimpleCommand(cmdName string, args []token, depth int, add findingSink
 }
 
 // unwrapCommandWords strips inline env assignments and transparent wrapper commands (sudo, env, etc.).
-func unwrapCommandWords(words []token) []token {
+func unwrapCommandWords(words []token, add findingSink) []token {
 	cur := words
 	for len(cur) > 0 {
 		if isEnvAssignment(cur[0].value) {
@@ -256,19 +266,31 @@ func unwrapCommandWords(words []token) []token {
 			return nil
 		case "sudo", "doas":
 			cur = skipPrefixOptions(cur[1:], map[string]bool{
-				"-u": true, "-g": true, "-C": true, "-D": true, "-h": true,
-				"-p": true, "-r": true, "-t": true, "-T": true, "-U": true,
+				"-u": true, "--user": true,
+				"-g": true, "--group": true,
+				"-C": true, "--close-from": true,
+				"-D": true, "--chdir": true,
+				"-h": true, "--host": true,
+				"-p": true, "--prompt": true,
+				"-r": true, "--role": true,
+				"-t": true, "--type": true,
+				"-T": true, "--command-timeout": true,
+				"-U": true, "--other-user": true,
+				"-R": true, "--chroot": true,
 			})
 		case "env":
-			cur = skipPrefixOptions(cur[1:], map[string]bool{
-				"-u": true, "-C": true, "-S": true, "-P": true,
-			})
+			cur = unwrapEnv(cur[1:], add)
 		case "command", "builtin", "exec", "nohup", "time":
 			cur = skipPrefixOptions(cur[1:], nil)
 		case "nice":
-			cur = skipPrefixOptions(cur[1:], map[string]bool{"-n": true})
+			cur = skipPrefixOptions(cur[1:], map[string]bool{
+				"-n": true, "--adjustment": true,
+			})
 		case "timeout":
-			rest := skipPrefixOptions(cur[1:], map[string]bool{"-s": true, "-k": true})
+			rest := skipPrefixOptions(cur[1:], map[string]bool{
+				"-s": true, "--signal": true,
+				"-k": true, "--kill-after": true,
+			})
 			if len(rest) > 0 && !strings.HasPrefix(rest[0].value, "-") {
 				rest = rest[1:]
 			}
@@ -282,8 +304,20 @@ func unwrapCommandWords(words []token) []token {
 	return nil
 }
 
-// skipPrefixOptions advances past options and inline assignments of a wrapper command.
-func skipPrefixOptions(args []token, valueFlags map[string]bool) []token {
+// unwrapEnv skips env flags and assignments, returning the command env would execute.
+// Like GNU env, a -S/--split-string payload is split and spliced in front of the remaining
+// arguments, then option parsing restarts on the rebuilt argument list.
+func unwrapEnv(args []token, add findingSink) []token {
+	valueFlags := map[string]bool{
+		"-u": true, "--unset": true,
+		"-C": true, "--chdir": true,
+		"-P": true,
+		"-a": true, "--argv0": true,
+		"--default-signal": true,
+		"--ignore-signal":  true,
+		"--block-signal":   true,
+	}
+
 	i := 0
 	for i < len(args) {
 		val := args[i].value
@@ -291,8 +325,19 @@ func skipPrefixOptions(args []token, valueFlags map[string]bool) []token {
 			i++
 			break
 		}
+		if payload, consumed, ok := envSplitPayload(args, i, valueFlags); ok {
+			if add != nil && (payload.hasDynamic || containsDynamicVar(payload.value)) {
+				add("env-split-dynamic", command.RiskModerate, "env -S executes a dynamically constructed string")
+			}
+			// Rebuild argv as split payload + remaining args and restart parsing; this terminates
+			// because every round drops the -S marker and splitting never lengthens the payload.
+			rest := args[i+consumed:]
+			args = append(splitEnvString(payload.value), rest...)
+			i = 0
+			continue
+		}
 		if strings.HasPrefix(val, "-") && val != "-" {
-			if valueFlags != nil && valueFlags[val] && i+1 < len(args) {
+			if takesNextOptionArg(val, valueFlags) && i+1 < len(args) {
 				i += 2
 				continue
 			}
@@ -308,6 +353,100 @@ func skipPrefixOptions(args []token, valueFlags map[string]bool) []token {
 	return args[i:]
 }
 
+// envSplitPayload detects an env -S/--split-string option at args[i] and returns its payload
+// token plus the number of argument tokens the option occupies.
+func envSplitPayload(args []token, i int, valueFlags map[string]bool) (token, int, bool) {
+	val := args[i].value
+	if p, ok := strings.CutPrefix(val, "--split-string="); ok {
+		return token{kind: tokenWord, value: p, hasDynamic: args[i].hasDynamic}, 1, true
+	}
+	if val == "--split-string" {
+		if i+1 < len(args) {
+			return args[i+1], 2, true
+		}
+		return token{kind: tokenWord}, 1, true
+	}
+	if !strings.HasPrefix(val, "-") || strings.HasPrefix(val, "--") {
+		return token{}, 0, false
+	}
+	// Scan the short option cluster the way getopt does: S takes the attached remainder or the
+	// next token, while an earlier value-taking flag swallows the rest of the cluster.
+	for j := 1; j < len(val); j++ {
+		c := val[j]
+		if c == 'S' {
+			if j+1 < len(val) {
+				return token{kind: tokenWord, value: val[j+1:], hasDynamic: args[i].hasDynamic}, 1, true
+			}
+			if i+1 < len(args) {
+				return args[i+1], 2, true
+			}
+			return token{kind: tokenWord}, 1, true
+		}
+		if valueFlags["-"+string(c)] {
+			return token{}, 0, false
+		}
+	}
+	return token{}, 0, false
+}
+
+// splitEnvString splits an env -S payload into argument tokens. It approximates GNU env's
+// splitting with the shell lexer; operators are not interpreted by env, so only words are kept.
+func splitEnvString(payload string) []token {
+	tokens, _ := tokenize(payload)
+	words := make([]token, 0, len(tokens))
+	for _, t := range tokens {
+		if t.kind == tokenWord {
+			words = append(words, t)
+		}
+	}
+	return words
+}
+
+// skipPrefixOptions advances past options and inline assignments of a wrapper command.
+func skipPrefixOptions(args []token, valueFlags map[string]bool) []token {
+	i := 0
+	for i < len(args) {
+		val := args[i].value
+		if val == "--" {
+			i++
+			break
+		}
+		if strings.HasPrefix(val, "-") && val != "-" {
+			if takesNextOptionArg(val, valueFlags) && i+1 < len(args) {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if isEnvAssignment(val) {
+			i++
+			continue
+		}
+		break
+	}
+	return args[i:]
+}
+
+// takesNextOptionArg reports whether flag consumes the following token as its argument.
+func takesNextOptionArg(flag string, valueFlags map[string]bool) bool {
+	if valueFlags == nil {
+		return false
+	}
+	if strings.HasPrefix(flag, "--") {
+		return !strings.ContainsRune(flag, '=') && valueFlags[flag]
+	}
+	// Scan a short option cluster left to right like getopt: the first value-taking flag consumes
+	// the rest of the cluster as its value (e.g. -Euroot), or the next token when it is last (e.g. -Eu).
+	for j := 1; j < len(flag); j++ {
+		if valueFlags["-"+flag[j:j+1]] {
+			return j == len(flag)-1
+		}
+	}
+	return false
+}
+
+// auditRM checks rm invocations for --no-preserve-root and recursive deletion of critical or dynamic targets.
 func auditRM(args []token, add findingSink) {
 	var recursive, noPreserveRoot bool
 	var targets []token
@@ -367,6 +506,7 @@ func auditRM(args []token, add findingSink) {
 	}
 }
 
+// auditDD checks dd output operands for writes to raw devices or dynamic paths.
 func auditDD(args []token, add findingSink) {
 	for _, arg := range args {
 		if target, ok := strings.CutPrefix(arg.value, "of="); ok {
@@ -379,6 +519,7 @@ func auditDD(args []token, add findingSink) {
 	}
 }
 
+// auditTee checks tee target paths for writes to raw block devices.
 func auditTee(args []token, add findingSink) {
 	afterDash := false
 	for _, arg := range args {
@@ -395,6 +536,7 @@ func auditTee(args []token, add findingSink) {
 	}
 }
 
+// auditChmod checks chmod invocations for recursive critical-path or overly permissive mode changes.
 func auditChmod(args []token, add findingSink) {
 	recursive, hasRef, positional := parsePermArgs(args)
 	if len(positional) == 0 {
@@ -425,6 +567,7 @@ func auditChmod(args []token, add findingSink) {
 	}
 }
 
+// auditChown checks recursive chown/chgrp invocations against critical system paths.
 func auditChown(cmdName string, args []token, add findingSink) {
 	recursive, hasRef, positional := parsePermArgs(args)
 	if !recursive {
@@ -445,6 +588,7 @@ func auditChown(cmdName string, args []token, add findingSink) {
 	add("recursive-chown", command.RiskModerate, fmt.Sprintf("recursively alters ownership via %s", cmdName))
 }
 
+// parsePermArgs extracts recursive/reference flags and positional arguments for chmod/chown/chgrp.
 func parsePermArgs(args []token) (recursive, hasReference bool, positional []token) {
 	afterDash := false
 	for _, arg := range args {
@@ -472,6 +616,7 @@ func parsePermArgs(args []token) (recursive, hasReference bool, positional []tok
 	return recursive, hasReference, positional
 }
 
+// auditInit checks init/telinit arguments for system halt (0) or reboot (6) runlevels.
 func auditInit(cmdName string, args []token, add findingSink) {
 	for _, arg := range args {
 		if arg.value == "0" || arg.value == "6" {
@@ -481,6 +626,7 @@ func auditInit(cmdName string, args []token, add findingSink) {
 	}
 }
 
+// auditSystemctl checks systemctl subcommands for poweroff, reboot, or halt actions.
 func auditSystemctl(args []token, add findingSink) {
 	for _, arg := range args {
 		if strings.HasPrefix(arg.value, "-") {
@@ -494,25 +640,52 @@ func auditSystemctl(args []token, add findingSink) {
 	}
 }
 
+// auditShellExec inspects shell -c invocations, skipping flags and "--" before the script string.
 func auditShellExec(cmdName string, args []token, depth int, add findingSink) {
+	optionWithArg := map[string]bool{"-o": true}
+	hasCFlag := false
 	for i := 0; i < len(args); i++ {
 		v := args[i].value
 		if v == "--" {
-			break
-		}
-		if strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "--") && strings.ContainsRune(v[1:], 'c') {
-			if i+1 < len(args) {
-				scriptArg := args[i+1]
-				if scriptArg.hasDynamic || containsDynamicVar(scriptArg.value) {
-					add("dynamic-shell-exec", command.RiskModerate, fmt.Sprintf("%s -c executes a dynamically constructed string", cmdName))
-				}
-				auditRecursive(scriptArg.value, depth+1, add)
+			if hasCFlag && i+1 < len(args) {
+				auditShellScriptArg(cmdName, args[i+1], depth, add)
 			}
 			return
 		}
+		if strings.HasPrefix(v, "-") && v != "-" {
+			if !strings.HasPrefix(v, "--") {
+				if strings.ContainsRune(v[1:], 'c') {
+					hasCFlag = true
+				}
+				if takesNextOptionArg(v, optionWithArg) && i+1 < len(args) {
+					i++
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(v, "+") && len(v) > 1 {
+			if v == "+o" && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		// The first non-option operand after -c is the command string to execute.
+		if hasCFlag {
+			auditShellScriptArg(cmdName, args[i], depth, add)
+		}
+		return
 	}
 }
 
+// auditShellScriptArg flags dynamic shell -c payloads and recursively audits their text.
+func auditShellScriptArg(cmdName string, scriptArg token, depth int, add findingSink) {
+	if scriptArg.hasDynamic || containsDynamicVar(scriptArg.value) {
+		add("dynamic-shell-exec", command.RiskModerate, fmt.Sprintf("%s -c executes a dynamically constructed string", cmdName))
+	}
+	auditRecursive(scriptArg.value, depth+1, add)
+}
+
+// auditXargs audits the subcommand executed by xargs and flags dynamic rm pipelines.
 func auditXargs(args []token, depth int, add findingSink) {
 	rest := skipPrefixOptions(args, map[string]bool{
 		"-I": true, "-i": true, "-n": true, "-P": true, "-d": true,
@@ -530,6 +703,7 @@ func auditXargs(args []token, depth int, add findingSink) {
 	}
 }
 
+// isRemoteFetcher reports whether cmdName fetches remote content over the network.
 func isRemoteFetcher(cmdName string) bool {
 	switch cmdName {
 	case "curl", "wget", "fetch", "lynx", "http", "xh":
@@ -539,6 +713,7 @@ func isRemoteFetcher(cmdName string) bool {
 	}
 }
 
+// isShellOrInterpreter reports whether cmdName executes shell or scripting code from input.
 func isShellOrInterpreter(cmdName string) bool {
 	switch cmdName {
 	case "sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh",
@@ -549,11 +724,12 @@ func isShellOrInterpreter(cmdName string) bool {
 	}
 }
 
+// containsRemoteFetch checks whether cmdText invokes a remote fetcher command.
 func containsRemoteFetch(cmdText string) bool {
 	lexed := lexCommand(cmdText)
 	for _, p := range lexed.pipelines {
 		for _, c := range p.commands {
-			words := unwrapCommandWords(c.words)
+			words := unwrapCommandWords(c.words, nil)
 			if len(words) > 0 && isRemoteFetcher(normalizeCmdName(words[0].value)) {
 				return true
 			}
@@ -562,6 +738,21 @@ func containsRemoteFetch(cmdText string) bool {
 	return false
 }
 
+// containsShellOrInterpreter checks whether cmdText invokes a shell or script interpreter.
+func containsShellOrInterpreter(cmdText string) bool {
+	lexed := lexCommand(cmdText)
+	for _, p := range lexed.pipelines {
+		for _, c := range p.commands {
+			words := unwrapCommandWords(c.words, nil)
+			if len(words) > 0 && isShellOrInterpreter(normalizeCmdName(words[0].value)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// normalizePosixTarget collapses slashes and cleans static POSIX paths (resolving . and ..).
 func normalizePosixTarget(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -573,9 +764,26 @@ func normalizePosixTarget(raw string) string {
 	if len(s) > 1 {
 		s = strings.TrimRight(s, "/")
 	}
-	return s
+	// Preserve tilde prefixes and dynamic variable expressions while cleaning static segments.
+	if strings.HasPrefix(s, "~") || containsDynamicVar(s) {
+		return s
+	}
+	// Keep explicit wildcard suffixes intact after cleaning their parent directory.
+	if strings.HasSuffix(s, "/*") {
+		parent := strings.TrimSuffix(s, "/*")
+		if parent == "" {
+			return "/*"
+		}
+		cleaned := path.Clean(parent)
+		if cleaned == "/" {
+			return "/*"
+		}
+		return cleaned + "/*"
+	}
+	return path.Clean(s)
 }
 
+// isDangerousRMTarget reports whether norm points to root, home, wildcard, or critical directories.
 func isDangerousRMTarget(norm string) bool {
 	switch norm {
 	case "/", "/*", "/.", "/..",
@@ -596,6 +804,7 @@ func isDangerousRMTarget(norm string) bool {
 	return false
 }
 
+// isCriticalSystemPath reports whether norm refers to root or a top-level system directory.
 func isCriticalSystemPath(norm string) bool {
 	switch norm {
 	case "/", "/*", "/bin", "/boot", "/dev", "/etc", "/home",
@@ -615,6 +824,7 @@ func isCriticalSystemPath(norm string) bool {
 	return false
 }
 
+// isRawBlockDevice reports whether target refers to a raw disk or partition device under /dev.
 func isRawBlockDevice(target string) bool {
 	norm := normalizePosixTarget(target)
 	if !strings.HasPrefix(norm, "/dev/") || isHarmlessDevNode(norm) {
@@ -629,6 +839,7 @@ func isRawBlockDevice(target string) bool {
 	return false
 }
 
+// isHarmlessDevNode reports whether norm is a standard pseudo-device safe for redirection or dd.
 func isHarmlessDevNode(norm string) bool {
 	switch norm {
 	case "/dev/null", "/dev/zero", "/dev/stdout", "/dev/stderr", "/dev/stdin",
@@ -638,11 +849,13 @@ func isHarmlessDevNode(norm string) bool {
 	return strings.HasPrefix(norm, "/dev/pts/") || strings.HasPrefix(norm, "/dev/tty")
 }
 
+// isOverlyPermissiveMode reports whether a chmod mode grants world-writable or setuid/setgid access.
 func isOverlyPermissiveMode(mode string) bool {
 	m := strings.TrimSpace(mode)
 	return m == "777" || m == "0777" || strings.Contains(m, "a+rwx") || strings.Contains(m, "o+w") || strings.Contains(m, "+s")
 }
 
+// isEnvAssignment reports whether word has valid POSIX shell KEY=VALUE assignment syntax.
 func isEnvAssignment(word string) bool {
 	eq := strings.IndexByte(word, '=')
 	if eq <= 0 {
@@ -662,10 +875,12 @@ func isEnvAssignment(word string) bool {
 	return true
 }
 
+// containsDynamicVar reports whether s contains unexpanded shell variable or backtick markers.
 func containsDynamicVar(s string) bool {
 	return strings.ContainsAny(s, "$`")
 }
 
+// joinTokenValues concatenates token values with single spaces for nested command inspection.
 func joinTokenValues(tokens []token) string {
 	parts := make([]string, 0, len(tokens))
 	for _, t := range tokens {
@@ -674,15 +889,20 @@ func joinTokenValues(tokens []token) string {
 	return strings.Join(parts, " ")
 }
 
-// hasTerminalControlChars detects raw control runes (excluding \n and \t) that can spoof previews.
+// hasTerminalControlChars detects raw control or bidi override runes (excluding \n and \t) that can spoof previews.
 func hasTerminalControlChars(s string) bool {
 	for _, r := range s {
 		if r == '\n' || r == '\t' {
 			continue
 		}
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || isBidiControlRune(r) {
 			return true
 		}
 	}
 	return false
+}
+
+// isBidiControlRune reports whether r is a Unicode bidirectional override or isolate control character.
+func isBidiControlRune(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }

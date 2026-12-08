@@ -243,3 +243,25 @@ func TestCollectDefaults(t *testing.T) {
 		t.Fatal("Collect() Cwd should not be empty")
 	}
 }
+
+// TestReadVisibleEntriesBoundsDotfileScans verifies scanCap stops scanning directories dominated by hidden files.
+func TestReadVisibleEntriesBoundsDotfileScans(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < minScanCap+5; i++ {
+		name := fmt.Sprintf(".hidden-%04d", i)
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := collectWithConfig(context.Background(), Options{WorkDir: dir, MaxEntries: 5}, probeConfig{osName: "linux"})
+	if err != nil {
+		t.Fatalf("collectWithConfig() error = %v", err)
+	}
+	if len(got.Entries) != 0 {
+		t.Fatalf("Entries = %v, want empty for dotfiles-only directory", got.Entries)
+	}
+	if !got.EntriesTruncated {
+		t.Fatal("EntriesTruncated = false, want true when hidden files exceed scanCap")
+	}
+}

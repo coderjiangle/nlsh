@@ -4,7 +4,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -28,10 +27,12 @@ type Dependencies struct {
 	Clipboard     executor.ClipboardWriter
 }
 
+// executorRunnerAdapter bridges a minimal cli.Executor to executor.ShellRunner.
 type executorRunnerAdapter struct {
 	exec Executor
 }
 
+// Run forwards command execution to the wrapped cli.Executor.
 func (a executorRunnerAdapter) Run(ctx context.Context, commandText string, _ io.Reader, _, _ io.Writer) error {
 	return a.exec.Execute(ctx, commandText)
 }
@@ -91,6 +92,7 @@ func NewRootCommandWithDeps(in io.Reader, out, errOut io.Writer, deps Dependenci
 	return root
 }
 
+// anyTaskFlagChanged reports whether any task-execution flag was explicitly provided on the CLI.
 func anyTaskFlagChanged(cmd *cobra.Command) bool {
 	flags := cmd.Flags()
 	for _, name := range []string{"model", "base-url", "dry-run", "yes", "force"} {
@@ -101,6 +103,7 @@ func anyTaskFlagChanged(cmd *cobra.Command) bool {
 	return false
 }
 
+// buildConfigOverrides translates explicitly changed CLI flags into config.Overrides pointers.
 func buildConfigOverrides(cmd *cobra.Command, modelVal, baseURLVal string, dryRunVal bool) config.Overrides {
 	var overrides config.Overrides
 	flags := cmd.Flags()
@@ -116,6 +119,7 @@ func buildConfigOverrides(cmd *cobra.Command, modelVal, baseURLVal string, dryRu
 	return overrides
 }
 
+// runPipeline executes the end-to-end config, sysctx, LLM generation, safety audit, and confirmation flow.
 func runPipeline(
 	ctx context.Context,
 	prompt string,
@@ -206,8 +210,5 @@ func runPipeline(
 		Runner:    runner,
 		Clipboard: clipboard,
 	})
-	if err != nil {
-		return fmt.Errorf("%w", err)
-	}
-	return nil
+	return err
 }

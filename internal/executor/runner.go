@@ -100,7 +100,7 @@ func (r *OSRunner) Run(ctx context.Context, commandText string, in io.Reader, ou
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return &ExitError{Code: exitErr.ExitCode(), Err: err}
+			return &ExitError{Code: exitCodeFromError(exitErr), Err: err}
 		}
 		return fmt.Errorf("execute command: %w", err)
 	}

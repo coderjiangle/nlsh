@@ -52,13 +52,18 @@ func RenderPreview(out io.Writer, data PreviewData) error {
 		b.WriteByte('\n')
 	}
 
-	safeCommand := sanitizeTerminalText(data.Proposal.Command, true)
+	safeCommand, escaped := formatCommandPreview(data.Proposal.Command)
 	safeExplanation := sanitizeTerminalText(data.Proposal.Explanation, false)
 
 	b.WriteString(titleStyle.Render("Command:"))
 	b.WriteByte('\n')
 	b.WriteString(cmdBoxStyle.Render(safeCommand))
 	b.WriteByte('\n')
+	// Announce escaped mode so readers know \\ is a literal backslash and \t, \r, \xNN are raw characters.
+	if escaped {
+		b.WriteString(mutedStyle.Render(`(contains control characters: shown as escapes such as \t; literal backslashes shown as \\)`))
+		b.WriteByte('\n')
+	}
 
 	b.WriteString(titleStyle.Render("Explanation: "))
 	if data.Modified || strings.TrimSpace(safeExplanation) == "" {
@@ -97,6 +102,7 @@ func RenderPreview(out io.Writer, data PreviewData) error {
 	return nil
 }
 
+// renderRiskBadge formats the risk classification label with its severity style.
 func renderRiskBadge(level command.RiskLevel, safeStyle, moderateStyle, dangerousStyle lipgloss.Style) string {
 	switch level {
 	case command.RiskSafe:
@@ -106,7 +112,7 @@ func renderRiskBadge(level command.RiskLevel, safeStyle, moderateStyle, dangerou
 	case command.RiskDangerous:
 		return dangerousStyle.Render("DANGEROUS")
 	default:
-		return dangerousStyle.Render(strings.ToUpper(string(level)))
+		return dangerousStyle.Render(strings.ToUpper(sanitizeTerminalText(string(level), false)))
 	}
 }
 
@@ -146,6 +152,66 @@ func RenderOutputFooter(out io.Writer, runErr error) error {
 		return fmt.Errorf("write output footer: %w", err)
 	}
 	return nil
+}
+
+// formatCommandPreview visibly escapes tabs and control runes without altering command semantics.
+// When any rune needs escaping, literal backslashes are doubled as well so a raw tab (\t) and a
+// literal backslash-t (\\t) render differently; the returned flag reports whether escaping applied.
+func formatCommandPreview(s string) (string, bool) {
+	// Plain commands are shown verbatim to keep common backslash usage (e.g. find -exec ... \;) readable.
+	if !needsPreviewEscape(s) {
+		return s, false
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '\n':
+			b.WriteByte('\n')
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\b':
+			b.WriteString(`\b`)
+		case unicode.IsControl(r) || isBidiControl(r):
+			if r <= 0xff {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String(), true
+}
+
+// needsPreviewEscape reports whether s contains invalid UTF-8, tabs, control runes (other than
+// newline), or bidi overrides that formatCommandPreview must render as visible escapes.
+func needsPreviewEscape(s string) bool {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			return true
+		}
+		if r != '\n' && (unicode.IsControl(r) || isBidiControl(r)) {
+			return true
+		}
+		i += size
+	}
+	return false
 }
 
 // sanitizeTerminalText strips ANSI/C1 escape sequences, control characters, and bidi overrides.
@@ -202,6 +268,7 @@ func sanitizeTerminalText(s string, allowNewline bool) string {
 	return b.String()
 }
 
+// skipEscSequence advances past a 7-bit ESC terminal sequence starting after 0x1b.
 func skipEscSequence(s string, i int) int {
 	if i >= len(s) {
 		return i
@@ -223,6 +290,7 @@ func skipEscSequence(s string, i int) int {
 	}
 }
 
+// skipCSIBody advances past CSI parameter, intermediate, and final bytes.
 func skipCSIBody(s string, i int) int {
 	for i < len(s) && s[i] >= 0x30 && s[i] <= 0x3F {
 		i++
@@ -236,6 +304,7 @@ func skipCSIBody(s string, i int) int {
 	return i
 }
 
+// skipStringSequence advances past an OSC/DCS/SOS/PM/APC string sequence until BEL or ST.
 func skipStringSequence(s string, i int) int {
 	for i < len(s) {
 		if s[i] == 0x07 {
@@ -253,6 +322,7 @@ func skipStringSequence(s string, i int) int {
 	return i
 }
 
+// isBidiControl reports whether r is a Unicode bidirectional override or isolate character.
 func isBidiControl(r rune) bool {
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
 }

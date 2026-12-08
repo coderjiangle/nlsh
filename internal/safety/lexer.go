@@ -27,8 +27,8 @@ type token struct {
 	value       string
 	hasDynamic  bool
 	subCmds     []string
-	hasRedir    bool
-	redirTarget string
+	outProcSubs []string
+	unclosed    bool
 }
 
 // commandUnit holds the words and redirection targets of one simple command inside a pipeline.
@@ -37,6 +37,7 @@ type commandUnit struct {
 	redirTargets []string
 	hasDynamic   bool
 	subCmds      []string
+	outProcSubs  []string
 }
 
 // pipeline represents one or more commands connected by pipes (| or |&).
@@ -46,15 +47,14 @@ type pipeline struct {
 
 // lexResult contains parsed pipelines plus structural warnings from tokenization.
 type lexResult struct {
-	pipelines      []pipeline
-	unclosedQuote  bool
-	hasForkBomb    bool
-	dynamicNotices []string
+	pipelines     []pipeline
+	unclosedQuote bool
+	hasForkBomb   bool
 }
 
 // lexCommand tokenizes a shell string into pipelines of simple commands without execution.
 func lexCommand(input string) lexResult {
-	tokens, unclosed, subCmds := tokenize(input)
+	tokens, unclosed := tokenize(input)
 	res := lexResult{
 		unclosedQuote: unclosed,
 	}
@@ -67,6 +67,7 @@ func lexCommand(input string) lexResult {
 	var currentPipe pipeline
 	var currentCmd commandUnit
 	expectRedirTarget := false
+	expectWriteRedir := false
 
 	flushCmd := func() {
 		if len(currentCmd.words) > 0 || len(currentCmd.redirTargets) > 0 || currentCmd.hasDynamic {
@@ -89,11 +90,18 @@ func lexCommand(input string) lexResult {
 		if len(tok.subCmds) > 0 {
 			currentCmd.subCmds = append(currentCmd.subCmds, tok.subCmds...)
 		}
+		if len(tok.outProcSubs) > 0 {
+			currentCmd.outProcSubs = append(currentCmd.outProcSubs, tok.outProcSubs...)
+		}
 
 		if expectRedirTarget {
+			isWrite := expectWriteRedir
 			expectRedirTarget = false
+			expectWriteRedir = false
 			if tok.kind == tokenWord {
-				currentCmd.redirTargets = append(currentCmd.redirTargets, tok.value)
+				if isWrite {
+					currentCmd.redirTargets = append(currentCmd.redirTargets, tok.value)
+				}
 				continue
 			}
 		}
@@ -104,17 +112,10 @@ func lexCommand(input string) lexResult {
 		case tokenPipe:
 			flushCmd()
 		case tokenRedir:
-			if tok.redirTarget != "" {
-				currentCmd.redirTargets = append(currentCmd.redirTargets, tok.redirTarget)
-			} else if isWriteRedir(tok.raw) {
-				expectRedirTarget = true
-			}
+			expectRedirTarget = true
+			expectWriteRedir = isWriteRedir(tok.raw)
 		case tokenWord:
-			if tok.hasRedir && tok.redirTarget != "" {
-				currentCmd.redirTargets = append(currentCmd.redirTargets, tok.redirTarget)
-			} else {
-				currentCmd.words = append(currentCmd.words, tok)
-			}
+			currentCmd.words = append(currentCmd.words, tok)
 		case tokenLParen, tokenRParen, tokenLBrace, tokenRBrace:
 			// Group delimiters act as command boundaries for static rule matching.
 			flushPipe()
@@ -122,17 +123,13 @@ func lexCommand(input string) lexResult {
 	}
 	flushPipe()
 
-	if len(subCmds) > 0 {
-		res.dynamicNotices = append(res.dynamicNotices, "contains command substitution")
-	}
 	return res
 }
 
 // tokenize scans shell text into words and operators while tracking quoting and substitutions.
-func tokenize(input string) ([]token, bool, []string) {
+func tokenize(input string) ([]token, bool) {
 	var tokens []token
 	var unclosedQuote bool
-	var allSubCmds []string
 
 	i := 0
 	n := len(input)
@@ -164,6 +161,9 @@ func tokenize(input string) ([]token, bool, []string) {
 
 		// Handle two-char and single-char operators.
 		if opTok, nextIdx, ok := readOperator(input, i, hasPrev && prevKind == tokenRParen, braceDepth > 0); ok {
+			if opTok.unclosed {
+				unclosedQuote = true
+			}
 			if opTok.kind == tokenLBrace {
 				braceDepth++
 			} else if opTok.kind == tokenRBrace && braceDepth > 0 {
@@ -181,16 +181,13 @@ func tokenize(input string) ([]token, bool, []string) {
 		if unclosed {
 			unclosedQuote = true
 		}
-		if len(wordTok.subCmds) > 0 {
-			allSubCmds = append(allSubCmds, wordTok.subCmds...)
-		}
 		tokens = append(tokens, wordTok)
 		prevKind = wordTok.kind
 		hasPrev = true
 		i = nextIdx
 	}
 
-	return tokens, unclosedQuote, allSubCmds
+	return tokens, unclosedQuote
 }
 
 // readOperator parses shell separators, pipes, parentheses, braces, and redirections at index i.
@@ -198,10 +195,10 @@ func readOperator(input string, i int, afterRParen, inBrace bool) (token, int, b
 	n := len(input)
 	ch := input[i]
 
-	// Check fd-prefixed redirections such as 1>, 2>, 1>>, 2>&1.
+	// Check fd-prefixed redirections such as 1>, 2>, 1>>, 2>&1, 0<&3.
 	if (ch >= '0' && ch <= '9') && i+1 < n && (input[i+1] == '>' || input[i+1] == '<') {
-		op, next := scanRedirOp(input, i+1)
-		return token{kind: tokenRedir, raw: input[i:next], redirTarget: op}, next, true
+		next := scanRedirOp(input, i+1)
+		return token{kind: tokenRedir, raw: input[i:next]}, next, true
 	}
 
 	if i+1 < n {
@@ -211,19 +208,33 @@ func readOperator(input string, i int, afterRParen, inBrace bool) (token, int, b
 			return token{kind: tokenSep, raw: two}, i + 2, true
 		case "|&":
 			return token{kind: tokenPipe, raw: two}, i + 2, true
-		case "&>", ">>", ">|", "<>":
+		case "&>", ">>", ">|", ">&", "<>", "<&", "<<":
 			if two == "&>" && i+2 < n && input[i+2] == '>' {
 				return token{kind: tokenRedir, raw: "&>>"}, i + 3, true
 			}
-			return token{kind: tokenRedir, raw: two}, i + 2, true
-		case "<(":
-			// Process substitution <(cmd): capture inner command as dynamic substitution.
-			inner, next, closed := readBalanced(input, i+2, '(', ')')
-			var subs []string
-			if closed && strings.TrimSpace(inner) != "" {
-				subs = append(subs, inner)
+			if two == "<<" && i+2 < n && (input[i+2] == '<' || input[i+2] == '-') {
+				return token{kind: tokenRedir, raw: input[i : i+3]}, i + 3, true
 			}
-			return token{kind: tokenWord, raw: input[i:next], value: input[i:next], hasDynamic: true, subCmds: subs}, next, true
+			return token{kind: tokenRedir, raw: two}, i + 2, true
+		case "<(", ">(":
+			// Process substitution <(cmd) or >(cmd): capture inner command for recursive auditing.
+			inner, next, closed := readBalanced(input, i+2, '(', ')')
+			var subs, outSubs []string
+			if strings.TrimSpace(inner) != "" {
+				subs = append(subs, inner)
+				if two == ">(" {
+					outSubs = append(outSubs, inner)
+				}
+			}
+			return token{
+				kind:        tokenWord,
+				raw:         input[i:next],
+				value:       input[i:next],
+				hasDynamic:  true,
+				subCmds:     subs,
+				outProcSubs: outSubs,
+				unclosed:    !closed,
+			}, next, true
 		}
 	}
 
@@ -252,13 +263,21 @@ func readOperator(input string, i int, afterRParen, inBrace bool) (token, int, b
 	return token{}, i, false
 }
 
-// scanRedirOp consumes >, >>, >|, or < after a file descriptor digit.
-func scanRedirOp(input string, i int) (string, int) {
+// scanRedirOp consumes a redirection operator starting at '>' or '<' after a file descriptor digit.
+func scanRedirOp(input string, i int) int {
 	n := len(input)
-	if i+1 < n && ((input[i] == '>' && (input[i+1] == '>' || input[i+1] == '|')) || (input[i] == '<' && input[i+1] == '>')) {
-		return "", i + 2
+	if i+1 < n {
+		switch input[i : i+2] {
+		case ">>", ">|", ">&", "<>", "<&":
+			return i + 2
+		case "<<":
+			if i+2 < n && (input[i+2] == '<' || input[i+2] == '-') {
+				return i + 3
+			}
+			return i + 2
+		}
 	}
-	return "", i + 1
+	return i + 1
 }
 
 // readWord parses a single word token, unquoting quotes/escapes and capturing substitutions.
@@ -319,6 +338,16 @@ func readWord(input string, start int, inBrace bool) (token, int, bool) {
 				}
 				if c == '$' {
 					hasDynamic = true
+					if i+1 < n && input[i+1] == '{' {
+						// Keep ${...} parameter expansions intact so their closing brace never ends the word.
+						_, nextIdx, ok := readBalanced(input, i+2, '{', '}')
+						if !ok {
+							unclosed = true
+						}
+						val.WriteString(input[i:nextIdx])
+						i = nextIdx
+						continue
+					}
 					if i+1 < n && input[i+1] == '(' {
 						inner, nextIdx, ok := readBalanced(input, i+2, '(', ')')
 						if ok && strings.TrimSpace(inner) != "" {
@@ -361,6 +390,16 @@ func readWord(input string, start int, inBrace bool) (token, int, bool) {
 
 		case '$':
 			hasDynamic = true
+			if i+1 < n && input[i+1] == '{' {
+				// Keep ${...} parameter expansions intact so their closing brace is not taken as a group end.
+				_, nextIdx, ok := readBalanced(input, i+2, '{', '}')
+				if !ok {
+					unclosed = true
+				}
+				val.WriteString(input[i:nextIdx])
+				i = nextIdx
+				continue
+			}
 			if i+1 < n && input[i+1] == '(' {
 				inner, nextIdx, ok := readBalanced(input, i+2, '(', ')')
 				if ok && strings.TrimSpace(inner) != "" {

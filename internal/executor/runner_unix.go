@@ -48,3 +48,14 @@ func prepareProcessTree(cmd *exec.Cmd, in io.Reader) func() {
 	}
 	return restoreTTY
 }
+
+// exitCodeFromError maps a child exit error to a POSIX status code (128+signal on signal termination).
+func exitCodeFromError(exitErr *exec.ExitError) int {
+	if code := exitErr.ExitCode(); code >= 0 {
+		return code
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return 1
+}

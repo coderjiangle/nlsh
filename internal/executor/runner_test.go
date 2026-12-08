@@ -28,6 +28,12 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Printf("stdout:%s", strings.TrimSpace(string(inBytes)))
 		fmt.Fprint(os.Stderr, "stderr:ok")
 		os.Exit(0)
+	case "exit0":
+		os.Exit(0)
+	case "echo_one_line":
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		fmt.Printf("got:%s", strings.TrimSpace(line))
+		os.Exit(0)
 	case "exit42":
 		os.Exit(42)
 	case "sleep":

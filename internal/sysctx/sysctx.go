@@ -135,6 +135,11 @@ func readVisibleEntries(ctx context.Context, workDir string, maxEntries, budgetB
 
 		batch, readErr := f.ReadDir(readDirBatchSize)
 		for _, entry := range batch {
+			// Enforce scanCap before skipping dotfiles so directories full of hidden entries stay bounded.
+			if scanned >= scanCap {
+				scanLimited = true
+				break
+			}
 			scanned++
 			name := entry.Name()
 			// Skip hidden entries (dotfiles such as .env, .git, .ssh) to minimize surface exposure.
@@ -142,10 +147,6 @@ func readVisibleEntries(ctx context.Context, workDir string, maxEntries, budgetB
 				continue
 			}
 			visible = append(visible, name)
-			if scanned >= scanCap {
-				scanLimited = true
-				break
-			}
 		}
 
 		if scanLimited || errors.Is(readErr, io.EOF) {

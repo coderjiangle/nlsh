@@ -1,8 +1,6 @@
 package executor
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +10,8 @@ import (
 	"nlsh/internal/command"
 	"nlsh/internal/safety"
 )
+
+const maxConfirmationLineBytes = 64 * 1024
 
 // ShellRunner executes an approved shell command with attached standard streams.
 type ShellRunner interface {
@@ -91,7 +91,6 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 		return SessionResult{Proposal: audited, Executed: true}, nil
 	}
 
-	reader := bufio.NewReader(in)
 	var copied, modified bool
 
 	for {
@@ -103,7 +102,7 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 			return SessionResult{}, err
 		}
 
-		line, eof, err := readLine(ctx, reader)
+		line, eof, err := readLine(ctx, in)
 		if err != nil {
 			return SessionResult{Proposal: audited, Aborted: true, Copied: copied, Modified: modified}, err
 		}
@@ -153,7 +152,7 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 			if _, err := io.WriteString(out, "New command: "); err != nil {
 				return SessionResult{}, fmt.Errorf("write modify prompt: %w", err)
 			}
-			newLine, editEOF, err := readLine(ctx, reader)
+			newLine, editEOF, err := readLine(ctx, in)
 			if err != nil {
 				return SessionResult{Proposal: audited, Aborted: true, Copied: copied, Modified: modified}, err
 			}
@@ -185,8 +184,7 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 
 		if audited.RiskLevel == command.RiskDangerous {
 			if choice == "yes" {
-				cmdIn := remainingInput(in, reader)
-				if err := runApprovedCommand(ctx, opts.Runner, audited.Command, cmdIn, out, errOut); err != nil {
+				if err := runApprovedCommand(ctx, opts.Runner, audited.Command, in, out, errOut); err != nil {
 					return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, err
 				}
 				return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, nil
@@ -198,8 +196,7 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 		}
 
 		if lower == "y" || lower == "yes" || lower == "e" || lower == "exec" || lower == "execute" {
-			cmdIn := remainingInput(in, reader)
-			if err := runApprovedCommand(ctx, opts.Runner, audited.Command, cmdIn, out, errOut); err != nil {
+			if err := runApprovedCommand(ctx, opts.Runner, audited.Command, in, out, errOut); err != nil {
 				return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, err
 			}
 			return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, nil
@@ -211,6 +208,7 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 	}
 }
 
+// canAutoExecute reports whether confirmation can be bypassed for the given risk and flags.
 func canAutoExecute(risk command.RiskLevel, yes, force bool) bool {
 	switch risk {
 	case command.RiskSafe, command.RiskModerate:
@@ -224,6 +222,7 @@ func canAutoExecute(risk command.RiskLevel, yes, force bool) bool {
 	}
 }
 
+// runApprovedCommand frames command output with dividers and runs the approved shell command.
 func runApprovedCommand(ctx context.Context, runner ShellRunner, commandText string, in io.Reader, out, errOut io.Writer) error {
 	if runner == nil {
 		return errors.New("shell runner is not configured")
@@ -238,6 +237,7 @@ func runApprovedCommand(ctx context.Context, runner ShellRunner, commandText str
 	return runErr
 }
 
+// writeActionPrompt writes the risk-appropriate interactive confirmation prompt to out.
 func writeActionPrompt(out io.Writer, risk command.RiskLevel) error {
 	var prompt string
 	if risk == command.RiskDangerous {
@@ -251,6 +251,7 @@ func writeActionPrompt(out io.Writer, risk command.RiskLevel) error {
 	return nil
 }
 
+// writeLine writes msg followed by a newline to out.
 func writeLine(out io.Writer, msg string) error {
 	if _, err := io.WriteString(out, msg+"\n"); err != nil {
 		return fmt.Errorf("write message: %w", err)
@@ -258,47 +259,51 @@ func writeLine(out io.Writer, msg string) error {
 	return nil
 }
 
+// readLineResult carries the outcome of an asynchronous single-line stdin read.
 type readLineResult struct {
 	line string
 	eof  bool
 	err  error
 }
 
-// remainingInput preserves any bytes buffered by bufio.Reader ahead of rawIn for child stdin.
-func remainingInput(rawIn io.Reader, br *bufio.Reader) io.Reader {
-	if br == nil || br.Buffered() == 0 {
-		return rawIn
-	}
-	buffered, err := br.Peek(br.Buffered())
-	if err != nil || len(buffered) == 0 {
-		return rawIn
-	}
-	copied := make([]byte, len(buffered))
-	copy(copied, buffered)
-	return io.MultiReader(bytes.NewReader(copied), rawIn)
-}
-
-func readLine(ctx context.Context, reader *bufio.Reader) (string, bool, error) {
+// readLine reads one newline-terminated line without buffering ahead, aborting on EOF, overflow, or cancel.
+// If ctx is cancelled while in.Read is blocked on an uncloseable stream (such as process stdin),
+// readLine returns promptly and leaves the reader goroutine to unwind when the stream closes or exits.
+func readLine(ctx context.Context, in io.Reader) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return "", false, fmt.Errorf("read input aborted: %w", err)
 	}
 
 	ch := make(chan readLineResult, 1)
 	go func() {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if strings.TrimSpace(line) == "" {
+		var lineBuf strings.Builder
+		var buf [1]byte
+
+		for {
+			n, err := in.Read(buf[:])
+			if n > 0 {
+				if buf[0] == '\n' {
+					ch <- readLineResult{line: strings.TrimRight(lineBuf.String(), "\r")}
+					return
+				}
+				if lineBuf.Len() >= maxConfirmationLineBytes {
+					ch <- readLineResult{
+						err: fmt.Errorf("confirmation input exceeds maximum length of %d bytes", maxConfirmationLineBytes),
+					}
+					return
+				}
+				lineBuf.WriteByte(buf[0])
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					// Truncated input without a completing newline is treated as EOF and never executes.
 					ch <- readLineResult{eof: true}
 					return
 				}
-				ch <- readLineResult{line: strings.TrimRight(line, "\r\n")}
+				ch <- readLineResult{err: fmt.Errorf("read confirmation input: %w", err)}
 				return
 			}
-			ch <- readLineResult{err: fmt.Errorf("read confirmation input: %w", err)}
-			return
 		}
-		ch <- readLineResult{line: strings.TrimRight(line, "\r\n")}
 	}()
 
 	select {

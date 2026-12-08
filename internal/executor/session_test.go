@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -110,6 +111,20 @@ func TestRunSession(t *testing.T) {
 			name:         "safe command aborts on EOF",
 			proposal:     safeProposal,
 			input:        "",
+			wantExecuted: false,
+			wantAborted:  true,
+		},
+		{
+			name:         "safe command aborts on non-empty EOF without newline",
+			proposal:     safeProposal,
+			input:        "y",
+			wantExecuted: false,
+			wantAborted:  true,
+		},
+		{
+			name:         "dangerous command aborts on non-empty EOF without newline",
+			proposal:     disguisedDangerous,
+			input:        "yes",
 			wantExecuted: false,
 			wantAborted:  true,
 		},
@@ -382,8 +397,8 @@ func TestRunSessionCancelWhileWaitingInput(t *testing.T) {
 	}
 }
 
-// TestRunSessionForwardsBufferedStdin ensures bytes read ahead by bufio.Reader reach the child command.
-func TestRunSessionForwardsBufferedStdin(t *testing.T) {
+// TestRunSessionForwardsRemainingStdin ensures unbuffered confirmation reads leave remaining stdin for the child command.
+func TestRunSessionForwardsRemainingStdin(t *testing.T) {
 	tests := []struct {
 		name     string
 		proposal command.Proposal
@@ -433,5 +448,126 @@ func TestRunSessionForwardsBufferedStdin(t *testing.T) {
 				t.Fatalf("runner stdin = %q, want %q", runner.inputs, []string{tt.wantIn})
 			}
 		})
+	}
+}
+
+// TestRunSessionRealPipeOpenUpstreamDoesNotHang verifies an open upstream pipe neither stalls WaitDelay nor loses stdin.
+func TestRunSessionRealPipeOpenUpstreamDoesNotHang(t *testing.T) {
+	t.Run("exits promptly when upstream pipe stays open and child ignores stdin", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		}()
+
+		if _, err := io.WriteString(pw, "y\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		runner := NewOSRunner(pr, &out, io.Discard)
+		runner.WaitDelay = 5 * time.Second
+		runner.makeCmd = helperCmdFactory("exit0")
+
+		done := make(chan error, 1)
+		go func() {
+			_, runErr := RunSession(context.Background(), command.Proposal{
+				Command:     "true",
+				Explanation: "do nothing",
+				RiskLevel:   command.RiskSafe,
+			}, SessionOptions{
+				In:     pr,
+				Out:    &out,
+				ErrOut: io.Discard,
+				Runner: runner,
+			})
+			done <- runErr
+		}()
+
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSession() error = %v", runErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunSession() stalled while upstream pipe remained open")
+		}
+	})
+
+	t.Run("forwards remaining line through real OS pipe while upstream stays open", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		}()
+
+		if _, err := io.WriteString(pw, "y\npayload\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		runner := NewOSRunner(pr, &out, io.Discard)
+		runner.WaitDelay = 5 * time.Second
+		runner.makeCmd = helperCmdFactory("echo_one_line")
+
+		done := make(chan error, 1)
+		go func() {
+			_, runErr := RunSession(context.Background(), command.Proposal{
+				Command:     "read-one-line",
+				Explanation: "read one line",
+				RiskLevel:   command.RiskSafe,
+			}, SessionOptions{
+				In:     pr,
+				Out:    &out,
+				ErrOut: io.Discard,
+				Runner: runner,
+			})
+			done <- runErr
+		}()
+
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSession() error = %v", runErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunSession() stalled while forwarding stdin on open pipe")
+		}
+
+		if !strings.Contains(out.String(), "got:payload") {
+			t.Fatalf("expected child to receive payload, got:\n%s", out.String())
+		}
+	})
+}
+
+// TestRunSessionRejectsOverlongInput verifies overlong confirmation or modify lines fail instead of truncating.
+func TestRunSessionRejectsOverlongInput(t *testing.T) {
+	overlong := strings.Repeat("a", maxConfirmationLineBytes+10) + "\n"
+	runner := &fakeRunner{}
+
+	res, err := RunSession(context.Background(), command.Proposal{
+		Command:     "ls -la",
+		Explanation: "list files",
+		RiskLevel:   command.RiskSafe,
+	}, SessionOptions{
+		In:     strings.NewReader("m\n" + overlong),
+		Out:    io.Discard,
+		ErrOut: io.Discard,
+		Runner: runner,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum length") {
+		t.Fatalf("RunSession() error = %v, want maximum length error", err)
+	}
+	if !res.Aborted || res.Executed {
+		t.Fatalf("RunSession() result = %+v, want Aborted=true, Executed=false", res)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("runner must not execute on overlong input: %v", runner.calls)
 	}
 }

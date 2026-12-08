@@ -8,7 +8,7 @@ import (
 	"nlsh/internal/command"
 )
 
-// TestRenderPreviewSanitizesTerminalControls verifies ANSI/C1/control sequences cannot spoof previews.
+// TestRenderPreviewSanitizesTerminalControls verifies command visible escaping and explanation sanitization.
 func TestRenderPreviewSanitizesTerminalControls(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -17,7 +17,7 @@ func TestRenderPreviewSanitizesTerminalControls(t *testing.T) {
 		forbid   []string
 	}{
 		{
-			name: "strips CSI clear-screen, cursor movement, OSC, CR, and C1 sequences from explanation and warnings",
+			name: "visibly escapes control sequences in command and strips them from explanation/warnings",
 			proposal: command.Proposal{
 				Command:     "echo safe\x1b[2J\x1b[H\rspoof",
 				Explanation: "\x1b[2J\x1b[Hfake\u009b31m explanation\x1b]0;spoofed-title\x07\r\nCommand: ls",
@@ -27,7 +27,7 @@ func TestRenderPreviewSanitizesTerminalControls(t *testing.T) {
 				},
 			},
 			want: []string{
-				"echo safespoof",
+				`echo safe\x1b[2J\x1b[H\rspoof`,
 				"fake explanation Command: ls",
 				"hidden warning",
 			},
@@ -42,6 +42,21 @@ func TestRenderPreviewSanitizesTerminalControls(t *testing.T) {
 			},
 		},
 		{
+			name: "renders literal tab visibly instead of converting it to a space",
+			proposal: command.Proposal{
+				Command:     "printf 'a\tb'\n",
+				Explanation: "print tab-separated pair",
+				RiskLevel:   command.RiskSafe,
+			},
+			want: []string{
+				`printf 'a\tb'`,
+			},
+			forbid: []string{
+				"printf 'a b'",
+				"\t",
+			},
+		},
+		{
 			name: "preserves legitimate multiline commands inside border box",
 			proposal: command.Proposal{
 				Command:     "if true; then\n\techo ok\nfi",
@@ -50,8 +65,52 @@ func TestRenderPreviewSanitizesTerminalControls(t *testing.T) {
 			},
 			want: []string{
 				"if true; then",
-				"echo ok",
+				`\techo ok`,
 				"fi",
+			},
+		},
+		{
+			name: "doubles literal backslashes when control characters are escaped",
+			proposal: command.Proposal{
+				Command:     "touch \"a\tb\" 'c\\td'",
+				Explanation: "create two files",
+				RiskLevel:   command.RiskSafe,
+			},
+			want: []string{
+				`touch "a\tb" 'c\\td'`,
+				"literal backslashes shown as",
+			},
+			forbid: []string{
+				"\t",
+			},
+		},
+		{
+			name: "shows plain backslash commands verbatim without escape notice",
+			proposal: command.Proposal{
+				Command:     `find . -name \*.log -exec rm {} \;`,
+				Explanation: "delete log files",
+				RiskLevel:   command.RiskModerate,
+			},
+			want: []string{
+				`find . -name \*.log -exec rm {} \;`,
+			},
+			forbid: []string{
+				`\\`,
+				"literal backslashes shown as",
+			},
+		},
+		{
+			name: "sanitizes ANSI escapes inside unrecognized risk level labels",
+			proposal: command.Proposal{
+				Command:     "ls",
+				Explanation: "list files",
+				RiskLevel:   command.RiskLevel("custom\x1b[31m-risk"),
+			},
+			want: []string{
+				"CUSTOM-RISK",
+			},
+			forbid: []string{
+				"\x1b[31m",
 			},
 		},
 	}

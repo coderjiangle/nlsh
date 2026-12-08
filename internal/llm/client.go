@@ -55,23 +55,27 @@ type Client struct {
 	httpClient *http.Client
 }
 
+// chatRequest is the JSON request body sent to an OpenAI-compatible /chat/completions endpoint.
 type chatRequest struct {
 	Model    string        `json:"model"`
 	Messages []chatMessage `json:"messages"`
 	Stream   bool          `json:"stream,omitempty"`
 }
 
+// chatMessage represents one role/content entry in a chat completions request.
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
 
+// apiErrorEnvelope decodes standard OpenAI-compatible error payloads from non-2xx responses.
 type apiErrorEnvelope struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
+// chatCompletionResponse decodes a non-streaming /chat/completions JSON response.
 type chatCompletionResponse struct {
 	Choices []struct {
 		Message struct {
@@ -81,6 +85,7 @@ type chatCompletionResponse struct {
 	} `json:"choices"`
 }
 
+// chatStreamChunk decodes one incremental SSE data frame from a streaming completion response.
 type chatStreamChunk struct {
 	Error *struct {
 		Message string `json:"message"`

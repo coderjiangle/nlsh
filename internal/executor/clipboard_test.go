@@ -44,11 +44,26 @@ func TestOSClipboard(t *testing.T) {
 			wantErr: "neither WAYLAND_DISPLAY nor DISPLAY is set",
 		},
 		{
-			name:    "missing clipboard utility reports clear error",
+			name:    "missing X11 clipboard utility reports only X11 candidates",
 			goos:    "linux",
 			env:     map[string]string{"DISPLAY": ":0"},
 			bins:    map[string]bool{},
-			wantErr: "none of [xclip, xsel, wl-copy] found in PATH",
+			wantErr: "none of [xclip, xsel] found in PATH",
+		},
+		{
+			name:    "missing Wayland clipboard utility reports only Wayland candidate",
+			goos:    "linux",
+			env:     map[string]string{"WAYLAND_DISPLAY": "wayland-0"},
+			bins:    map[string]bool{"xclip": true},
+			wantErr: "none of [wl-copy] found in PATH",
+		},
+		{
+			name:     "linux dual Wayland and X11 session falls back to xclip when wl-copy is absent",
+			goos:     "linux",
+			env:      map[string]string{"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"},
+			bins:     map[string]bool{"xclip": true},
+			wantBin:  "xclip",
+			wantArgs: []string{"-selection", "clipboard"},
 		},
 		{
 			name:    "clipboard tool failure is propagated",
