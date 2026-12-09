@@ -8,6 +8,8 @@
 - **Privacy by Default**: Sends only your prompt and minimal read-only host metadata (OS, distro/kernel, `$SHELL`, `cwd`, and visible non-hidden directory entry names); never reads or uploads `.env`, file contents, or other environment variables.
 - **Low Latency & Static Binary**: No `init()` probing, lazy config and HTTP client initialization, and `CGO_ENABLED=0` static single-binary builds.
 
+![nlsh demo](assets/example.gif)
+
 ## Installation & Build
 
 Requires Go 1.24+:
