@@ -55,6 +55,7 @@ func TestRootCommandHelpAndValidation(t *testing.T) {
 		{name: "short help", args: []string{"-h"}},
 		{name: "whitespace prompt rejected", args: []string{"   "}, wantErr: "must not be empty"},
 		{name: "flags without task rejected", args: []string{"--dry-run"}, wantErr: "missing natural-language task"},
+		{name: "short dry-run flag without task rejected", args: []string{"-d"}, wantErr: "missing natural-language task"},
 		{name: "removed --yes flag rejected", args: []string{"--yes", "list files"}, wantErr: "unknown flag"},
 		{name: "removed --force flag rejected", args: []string{"--force", "list files"}, wantErr: "unknown flag"},
 		{name: "unknown flag rejected", args: []string{"--unknown-flag"}, wantErr: "unknown flag"},
@@ -95,7 +96,7 @@ func TestRootCommandHelpAndValidation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute() error = %v", err)
 			}
-			for _, fragment := range []string{"Natural Language Shell", "Usage:", "--help", "--dry-run", "--model", "--base-url"} {
+			for _, fragment := range []string{"Natural Language Shell", "Usage:", "--help", "-d, --dry-run", "--model", "--base-url"} {
 				if !strings.Contains(out.String(), fragment) {
 					t.Errorf("help is missing %q: %s", fragment, out.String())
 				}
@@ -188,6 +189,18 @@ func TestEndToEndGuardrails(t *testing.T) {
 			name:  "dry-run CLI flag never executes even with yes input",
 			env:   map[string]string{"NLSH_API_KEY": secretKey},
 			args:  []string{"--dry-run", "wipe disk"},
+			input: "yes\n",
+			proposal: command.Proposal{
+				Command:     "rm -rf /",
+				Explanation: "remove root",
+				RiskLevel:   command.RiskDangerous,
+			},
+			wantOut: "[DRY-RUN]",
+		},
+		{
+			name:  "short -d dry-run alias never executes even with yes input",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"-d", "wipe disk"},
 			input: "yes\n",
 			proposal: command.Proposal{
 				Command:     "rm -rf /",

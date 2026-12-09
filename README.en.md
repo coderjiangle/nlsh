@@ -57,7 +57,7 @@ nlsh [task description...] [flags]
 | --- | --- |
 | `--model <name>` | Override the LLM model name |
 | `--base-url <url>` | Override the API base URL (`http` / `https`) |
-| `--dry-run` | Audit and preview only, never execute |
+| `-d`, `--dry-run` | Audit and preview only, never execute |
 | `-h`, `--help` | Show help |
 
 ### Interactive Actions & Examples
@@ -66,8 +66,8 @@ nlsh [task description...] [flags]
 - `dangerous` commands display a red warning banner, reject `y`/`e`, and require typing full `yes`.
 
 ```bash
-# Preview only without executing
-nlsh --dry-run "find .log files larger than 100MB in the current directory"
+# Preview only without executing (short flag -d)
+nlsh -d "find .log files larger than 100MB in the current directory"
 
 # Normal confirmation
 nlsh "show disk usage of each subdirectory here"

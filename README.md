@@ -57,7 +57,7 @@ nlsh [task description...] [flags]
 | --- | --- |
 | `--model <name>` | 覆盖模型名称 |
 | `--base-url <url>` | 覆盖服务地址（`http` / `https`） |
-| `--dry-run` | 仅预览与审计，绝不执行 |
+| `-d`, `--dry-run` | 仅预览与审计，绝不执行 |
 | `-h`, `--help` | 显示帮助 |
 
 ### 交互操作与示例
@@ -66,8 +66,8 @@ nlsh [task description...] [flags]
 - `dangerous` 命令会展示红色高危横幅，拒绝 `y`/`e`，必须输入完整 `yes`。
 
 ```bash
-# 只预览不执行
-nlsh --dry-run "查找当前目录下大于 100MB 的 .log 文件"
+# 只预览不执行（简写 -d）
+nlsh -d "查找当前目录下大于 100MB 的 .log 文件"
 
 # 普通确认执行
 nlsh "统计当前目录各子文件夹磁盘占用"

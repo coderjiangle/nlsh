@@ -79,7 +79,7 @@ func NewRootCommandWithDeps(in io.Reader, out, errOut io.Writer, deps Dependenci
 	flags := root.Flags()
 	flags.StringVar(&modelFlag, "model", "", "Override the LLM model name")
 	flags.StringVar(&baseURLFlag, "base-url", "", "Override the OpenAI-compatible API base URL")
-	flags.BoolVar(&dryRunFlag, "dry-run", false, "Generate, audit, and preview the command without executing")
+	flags.BoolVarP(&dryRunFlag, "dry-run", "d", false, "Generate, audit, and preview the command without executing")
 
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetIn(in)
