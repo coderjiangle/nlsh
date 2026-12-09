@@ -48,8 +48,6 @@ func NewRootCommandWithDeps(in io.Reader, out, errOut io.Writer, deps Dependenci
 		modelFlag   string
 		baseURLFlag string
 		dryRunFlag  bool
-		yesFlag     bool
-		forceFlag   bool
 	)
 
 	root := &cobra.Command{
@@ -74,7 +72,7 @@ func NewRootCommandWithDeps(in io.Reader, out, errOut io.Writer, deps Dependenci
 			}
 
 			overrides := buildConfigOverrides(cmd, modelFlag, baseURLFlag, dryRunFlag)
-			return runPipeline(cmd.Context(), prompt, overrides, yesFlag, forceFlag, in, out, errOut, deps)
+			return runPipeline(cmd.Context(), prompt, overrides, in, out, errOut, deps)
 		},
 	}
 
@@ -82,8 +80,6 @@ func NewRootCommandWithDeps(in io.Reader, out, errOut io.Writer, deps Dependenci
 	flags.StringVar(&modelFlag, "model", "", "Override the LLM model name")
 	flags.StringVar(&baseURLFlag, "base-url", "", "Override the OpenAI-compatible API base URL")
 	flags.BoolVar(&dryRunFlag, "dry-run", false, "Generate, audit, and preview the command without executing")
-	flags.BoolVar(&yesFlag, "yes", false, "Skip interactive confirmation for safe and moderate commands (ignored for dangerous)")
-	flags.BoolVar(&forceFlag, "force", false, "Skip interactive confirmation for dangerous commands (does not bypass safe/moderate)")
 
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetIn(in)
@@ -95,7 +91,7 @@ func NewRootCommandWithDeps(in io.Reader, out, errOut io.Writer, deps Dependenci
 // anyTaskFlagChanged reports whether any task-execution flag was explicitly provided on the CLI.
 func anyTaskFlagChanged(cmd *cobra.Command) bool {
 	flags := cmd.Flags()
-	for _, name := range []string{"model", "base-url", "dry-run", "yes", "force"} {
+	for _, name := range []string{"model", "base-url", "dry-run"} {
 		if flags.Changed(name) {
 			return true
 		}
@@ -124,7 +120,6 @@ func runPipeline(
 	ctx context.Context,
 	prompt string,
 	overrides config.Overrides,
-	yesFlag, forceFlag bool,
 	in io.Reader,
 	out, errOut io.Writer,
 	deps Dependencies,
@@ -172,7 +167,7 @@ func runPipeline(
 	}
 
 	provider := newProvider(cfg, progressFn)
-	spin.Start("Thinking...")
+	spin.Start("Analyzing...")
 	proposal, err := provider.Generate(ctx, command.Request{
 		Prompt: prompt,
 		System: snapshot,
@@ -201,8 +196,6 @@ func runPipeline(
 	}
 
 	_, err = executor.RunSession(ctx, audited, executor.SessionOptions{
-		Yes:       yesFlag,
-		Force:     forceFlag,
 		DryRun:    cfg.DryRun,
 		In:        in,
 		Out:       out,

@@ -4,7 +4,7 @@
 
 `nlsh` is a single-binary Go CLI tool that translates natural-language tasks into Linux shell commands via OpenAI-compatible LLM APIs, then performs local static auditing, preview rendering, and explicit user confirmation before execution.
 
-- **Zero-Trust Execution**: Displays the command, explanation, and risk level before running anything; `dangerous` commands ignore `--yes` and require typing full `yes` or `--force`.
+- **Zero-Trust Execution**: Always displays the command, explanation, and risk level and requires explicit human confirmation before execution; `dangerous` commands require typing full `yes`.
 - **Privacy by Default**: Sends only your prompt and minimal read-only host metadata (OS, distro/kernel, `$SHELL`, `cwd`, and visible non-hidden directory entry names); never reads or uploads `.env`, file contents, or other environment variables.
 - **Low Latency & Static Binary**: No `init()` probing, lazy config and HTTP client initialization, and `CGO_ENABLED=0` static single-binary builds.
 
@@ -55,14 +55,12 @@ nlsh [task description...] [flags]
 | --- | --- |
 | `--model <name>` | Override the LLM model name |
 | `--base-url <url>` | Override the API base URL (`http` / `https`) |
-| `--dry-run` | Audit and preview only, never execute (overrides `--yes` and `--force`) |
-| `--yes` | Skip confirmation for `safe` / `moderate` commands (ignored for `dangerous`) |
-| `--force` | Skip confirmation for `dangerous` commands (does not bypass normal confirmation) |
+| `--dry-run` | Audit and preview only, never execute |
 | `-h`, `--help` | Show help |
 
 ### Interactive Actions & Examples
 
-- Prompt actions: `[Y/E]` execute, `[C]` copy to clipboard, `[M]` modify manually (discards the old model explanation and re-audits), `[A/n]` abort (empty input or `EOF` never executes).
+- Prompt actions: `(e)xecute` (also accepts `y`), `(c)opy` to clipboard, `(m)odify` manually (discards the old model explanation and re-audits), `(A)bort` (Enter, empty input, or `EOF` defaults to abort and never executes).
 - `dangerous` commands display a red warning banner, reject `y`/`e`, and require typing full `yes`.
 
 ```bash
@@ -72,8 +70,8 @@ nlsh --dry-run "find .log files larger than 100MB in the current directory"
 # Normal confirmation
 nlsh "show disk usage of each subdirectory here"
 
-# Dangerous command: --yes is ignored and full 'yes' is still required
-nlsh --yes "delete temporary root directory"
+# Dangerous command: displays a red warning banner and requires typing full 'yes'
+nlsh "delete temporary root directory"
 ```
 
 ## Safety Boundaries

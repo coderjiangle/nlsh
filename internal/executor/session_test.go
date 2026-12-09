@@ -129,24 +129,15 @@ func TestRunSession(t *testing.T) {
 			wantAborted:  true,
 		},
 		{
-			name:         "safe command executes without prompt when --yes is set",
-			proposal:     safeProposal,
-			opts:         SessionOptions{Yes: true},
-			wantExecuted: true,
-			wantCalls:    []string{"ls -la"},
-		},
-		{
-			name:         "moderate command with --force but without --yes still prompts and aborts on EOF",
+			name:         "moderate command requires confirmation and aborts on EOF",
 			proposal:     moderateProposal,
-			opts:         SessionOptions{Force: true},
 			input:        "",
 			wantExecuted: false,
 			wantAborted:  true,
 		},
 		{
-			name:           "dangerous command ignores --yes and rejects short y",
+			name:           "dangerous command rejects short y",
 			proposal:       disguisedDangerous,
-			opts:           SessionOptions{Yes: true},
 			input:          "y\n",
 			wantExecuted:   false,
 			wantAborted:    true,
@@ -155,23 +146,15 @@ func TestRunSession(t *testing.T) {
 		{
 			name:           "dangerous command executes on exact yes",
 			proposal:       disguisedDangerous,
-			opts:           SessionOptions{Yes: true},
 			input:          "yes\n",
 			wantExecuted:   true,
 			wantCalls:      []string{"rm -rf /"},
 			wantOutContain: []string{"DANGEROUS COMMAND WARNING"},
 		},
 		{
-			name:         "dangerous command executes when --force is explicitly set",
-			proposal:     disguisedDangerous,
-			opts:         SessionOptions{Force: true},
-			wantExecuted: true,
-			wantCalls:    []string{"rm -rf /"},
-		},
-		{
-			name:           "dry-run overrides both --yes and --force and never executes",
+			name:           "dry-run previews without executing",
 			proposal:       disguisedDangerous,
-			opts:           SessionOptions{DryRun: true, Yes: true, Force: true},
+			opts:           SessionOptions{DryRun: true},
 			input:          "yes\n",
 			wantExecuted:   false,
 			wantDryRun:     true,
@@ -261,7 +244,7 @@ func TestRunSession(t *testing.T) {
 func TestRunSessionEmptyCommand(t *testing.T) {
 	runner := &fakeRunner{}
 	_, err := RunSession(context.Background(), command.Proposal{Command: "   ", RiskLevel: command.RiskSafe}, SessionOptions{
-		Yes:    true,
+		In:     strings.NewReader("y\n"),
 		Runner: runner,
 	})
 	if err == nil || !strings.Contains(err.Error(), "empty command") {
@@ -305,7 +288,7 @@ func TestRunSessionOutputBoundaries(t *testing.T) {
 				Explanation: "print greeting",
 				RiskLevel:   command.RiskSafe,
 			}, SessionOptions{
-				Yes:    true,
+				In:     strings.NewReader("y\n"),
 				Out:    &out,
 				ErrOut: &errOut,
 				Runner: runner,

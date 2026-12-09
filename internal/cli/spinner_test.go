@@ -30,9 +30,9 @@ func TestSpinnerTTY(t *testing.T) {
 	out := &syncBuffer{}
 	spin := newSpinnerWithTTY(out, true, 5*time.Millisecond)
 
-	spin.Start("Thinking...")
+	spin.Start("Analyzing...")
 	deadline := time.Now().Add(500 * time.Millisecond)
-	for !strings.Contains(out.String(), "Thinking...") && time.Now().Before(deadline) {
+	for !strings.Contains(out.String(), "Analyzing...") && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
@@ -47,7 +47,7 @@ func TestSpinnerTTY(t *testing.T) {
 	spin.Stop()
 
 	got := out.String()
-	if !strings.Contains(got, "Thinking...") {
+	if !strings.Contains(got, "Analyzing...") {
 		t.Fatalf("expected initial label in spinner output, got %q", got)
 	}
 	if !strings.Contains(got, "Generating command...") {
@@ -63,7 +63,7 @@ func TestSpinnerNonTTY(t *testing.T) {
 	var out bytes.Buffer
 	spin := newSpinnerWithTTY(&out, false, 5*time.Millisecond)
 
-	spin.Start("Thinking...")
+	spin.Start("Analyzing...")
 	spin.SetLabel("Generating command...")
 	spin.SetLabel("Generating command...")
 	spin.Stop()

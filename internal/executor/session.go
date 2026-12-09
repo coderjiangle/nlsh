@@ -25,8 +25,6 @@ type ClipboardWriter interface {
 
 // SessionOptions configures preview, confirmation guardrails, and execution dependencies.
 type SessionOptions struct {
-	Yes       bool
-	Force     bool
 	DryRun    bool
 	In        io.Reader
 	Out       io.Writer
@@ -82,13 +80,6 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 			Proposal: audited,
 			DryRun:   true,
 		}, nil
-	}
-
-	if canAutoExecute(audited.RiskLevel, opts.Yes, opts.Force) {
-		if err := runApprovedCommand(ctx, opts.Runner, audited.Command, in, out, errOut); err != nil {
-			return SessionResult{Proposal: audited, Executed: true}, err
-		}
-		return SessionResult{Proposal: audited, Executed: true}, nil
 	}
 
 	var copied, modified bool
@@ -202,23 +193,9 @@ func RunSession(ctx context.Context, proposal command.Proposal, opts SessionOpti
 			return SessionResult{Proposal: audited, Executed: true, Copied: copied, Modified: modified}, nil
 		}
 
-		if err := writeLine(out, "Unrecognized input. Use Y/e to execute, c to copy, m to modify, or n/a to abort."); err != nil {
+		if err := writeLine(out, "Unrecognized input. Use e/y to execute, c to copy, m to modify, or a/n to abort."); err != nil {
 			return SessionResult{}, err
 		}
-	}
-}
-
-// canAutoExecute reports whether confirmation can be bypassed for the given risk and flags.
-func canAutoExecute(risk command.RiskLevel, yes, force bool) bool {
-	switch risk {
-	case command.RiskSafe, command.RiskModerate:
-		// --force does not bypass normal confirmation when --yes is not set.
-		return yes
-	case command.RiskDangerous:
-		// --yes is ignored for dangerous commands; only --force bypasses interactive confirmation.
-		return force
-	default:
-		return false
 	}
 }
 
@@ -241,9 +218,9 @@ func runApprovedCommand(ctx context.Context, runner ShellRunner, commandText str
 func writeActionPrompt(out io.Writer, risk command.RiskLevel) error {
 	var prompt string
 	if risk == command.RiskDangerous {
-		prompt = "Action [type 'yes' to execute / (C)opy / (M)odify / (A)bort]: "
+		prompt = "Action [type 'yes' to execute / (c)opy / (m)odify / (A)bort]: "
 	} else {
-		prompt = "Action [Y/n | (E)xecute / (C)opy / (M)odify / (A)bort]: "
+		prompt = "Action [(e)xecute / (c)opy / (m)odify / (A)bort]: "
 	}
 	if _, err := io.WriteString(out, prompt); err != nil {
 		return fmt.Errorf("write confirmation prompt: %w", err)

@@ -54,7 +54,9 @@ func TestRootCommandHelpAndValidation(t *testing.T) {
 		{name: "long help", args: []string{"--help"}},
 		{name: "short help", args: []string{"-h"}},
 		{name: "whitespace prompt rejected", args: []string{"   "}, wantErr: "must not be empty"},
-		{name: "flags without task rejected", args: []string{"--yes"}, wantErr: "missing natural-language task"},
+		{name: "flags without task rejected", args: []string{"--dry-run"}, wantErr: "missing natural-language task"},
+		{name: "removed --yes flag rejected", args: []string{"--yes", "list files"}, wantErr: "unknown flag"},
+		{name: "removed --force flag rejected", args: []string{"--force", "list files"}, wantErr: "unknown flag"},
 		{name: "unknown flag rejected", args: []string{"--unknown-flag"}, wantErr: "unknown flag"},
 	}
 
@@ -93,9 +95,14 @@ func TestRootCommandHelpAndValidation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute() error = %v", err)
 			}
-			for _, fragment := range []string{"Natural Language Shell", "Usage:", "--help", "--dry-run", "--yes", "--force", "--model", "--base-url"} {
+			for _, fragment := range []string{"Natural Language Shell", "Usage:", "--help", "--dry-run", "--model", "--base-url"} {
 				if !strings.Contains(out.String(), fragment) {
 					t.Errorf("help is missing %q: %s", fragment, out.String())
+				}
+			}
+			for _, removed := range []string{"--yes", "--force"} {
+				if strings.Contains(out.String(), removed) {
+					t.Errorf("help must not advertise removed flag %q: %s", removed, out.String())
 				}
 			}
 			if len(exec.calls) != 0 {
@@ -156,7 +163,8 @@ func TestEndToEndGuardrails(t *testing.T) {
 		{
 			name:     "dry-run from config.yaml is preserved when --dry-run flag is omitted",
 			yamlBody: "api_key: " + secretKey + "\ndry_run: true\n",
-			args:     []string{"--yes", "list files"},
+			args:     []string{"list files"},
+			input:    "y\n",
 			proposal: command.Proposal{
 				Command:     "ls -la",
 				Explanation: "list directory contents",
@@ -167,7 +175,8 @@ func TestEndToEndGuardrails(t *testing.T) {
 		{
 			name:     "explicit --dry-run=false overrides config.yaml dry_run true",
 			yamlBody: "api_key: " + secretKey + "\ndry_run: true\n",
-			args:     []string{"--dry-run=false", "--yes", "list files"},
+			args:     []string{"--dry-run=false", "list files"},
+			input:    "y\n",
 			proposal: command.Proposal{
 				Command:     "ls -la",
 				Explanation: "list directory contents",
@@ -176,9 +185,10 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantCalls: []string{"ls -la"},
 		},
 		{
-			name: "dry-run CLI flag overrides --yes and --force",
-			env:  map[string]string{"NLSH_API_KEY": secretKey},
-			args: []string{"--dry-run", "--yes", "--force", "wipe disk"},
+			name:  "dry-run CLI flag never executes even with yes input",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"--dry-run", "wipe disk"},
+			input: "yes\n",
 			proposal: command.Proposal{
 				Command:     "rm -rf /",
 				Explanation: "remove root",
@@ -187,9 +197,9 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "[DRY-RUN]",
 		},
 		{
-			name:  "dangerous command ignores --yes and aborts on short y",
+			name:  "dangerous command aborts on short y",
 			env:   map[string]string{"NLSH_API_KEY": secretKey},
-			args:  []string{"--yes", "delete root"},
+			args:  []string{"delete root"},
 			input: "y\n",
 			proposal: command.Proposal{
 				Command:     "rm -rf /",
@@ -199,9 +209,9 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
-			name:  "conditional dangerous command ignores --yes end-to-end",
+			name:  "conditional dangerous command rejects short y end-to-end",
 			env:   map[string]string{"NLSH_API_KEY": secretKey},
-			args:  []string{"--yes", "conditional shutdown"},
+			args:  []string{"conditional shutdown"},
 			input: "y\n",
 			proposal: command.Proposal{
 				Command:     "if true; then shutdown now; fi",
@@ -211,9 +221,9 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
-			name:  "loop dangerous command ignores --yes end-to-end",
+			name:  "loop dangerous command rejects short y end-to-end",
 			env:   map[string]string{"NLSH_API_KEY": secretKey},
-			args:  []string{"--yes", "loop delete"},
+			args:  []string{"loop delete"},
 			input: "y\n",
 			proposal: command.Proposal{
 				Command:     "for x in a; do rm -rf /; done",
@@ -223,9 +233,9 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
-			name:  "sudo --user root shutdown now ignores --yes end-to-end",
+			name:  "sudo --user root shutdown now rejects short y end-to-end",
 			env:   map[string]string{"NLSH_API_KEY": secretKey},
-			args:  []string{"--yes", "wrapped shutdown"},
+			args:  []string{"wrapped shutdown"},
 			input: "y\n",
 			proposal: command.Proposal{
 				Command:     "sudo --user root shutdown now",
@@ -235,9 +245,9 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
-			name:  "env --chdir and env -S dangerous commands ignore --yes end-to-end",
+			name:  "env --chdir and env -S dangerous commands reject short y end-to-end",
 			env:   map[string]string{"NLSH_API_KEY": secretKey},
-			args:  []string{"--yes", "env wrapped shutdown"},
+			args:  []string{"env wrapped shutdown"},
 			input: "y\n",
 			proposal: command.Proposal{
 				Command:     "env --chdir /tmp true && env -S 'shutdown now'",
@@ -247,9 +257,10 @@ func TestEndToEndGuardrails(t *testing.T) {
 			wantOut: "DANGEROUS COMMAND WARNING",
 		},
 		{
-			name: "dangerous command executes with --force",
-			env:  map[string]string{"NLSH_API_KEY": secretKey},
-			args: []string{"--force", "delete root"},
+			name:  "dangerous command executes only after typing full yes",
+			env:   map[string]string{"NLSH_API_KEY": secretKey},
+			args:  []string{"delete root"},
+			input: "yes\n",
 			proposal: command.Proposal{
 				Command:     "rm -rf /",
 				Explanation: "remove root",
@@ -261,7 +272,8 @@ func TestEndToEndGuardrails(t *testing.T) {
 			name:     "model and base-url flags override env and config",
 			yamlBody: "api_key: " + secretKey + "\nmodel: file-model\nbase_url: https://file.example/v1\n",
 			env:      map[string]string{"NLSH_MODEL": "env-model", "NLSH_BASE_URL": "https://env.example/v1"},
-			args:     []string{"--model", "cli-model", "--base-url", "https://cli.example/v1", "--yes", "show cwd"},
+			args:     []string{"--model", "cli-model", "--base-url", "https://cli.example/v1", "show cwd"},
+			input:    "y\n",
 			proposal: command.Proposal{
 				Command:     "pwd",
 				Explanation: "print working directory",
@@ -430,7 +442,7 @@ func TestOfflineHTTPIntegration(t *testing.T) {
 			},
 			Executor: exec,
 		})
-		root.SetArgs([]string{"--base-url", srv.URL, "--yes", "list files"})
+		root.SetArgs([]string{"--base-url", srv.URL, "list files"})
 
 		err := root.Execute()
 		if err == nil || !strings.Contains(err.Error(), "failed to parse llm response") {
